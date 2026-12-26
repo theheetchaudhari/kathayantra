@@ -30,7 +30,7 @@ kathayantra/
 
 ## Current Status
 
-**Phase:** Project Foundation & Documentation  
+**Phase:** Phase 2 — Database & Security Implementation (Completed & Verified)  
 See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and blockers.
 
 ## Tech Stack (Approved)
@@ -44,7 +44,7 @@ See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and b
 
 > Setup instructions will be finalized as backend and Supabase scaffolding are completed.
 
-1. Copy `.env.example` to `.env` and configure required credentials.
+1. Copy `frontend/.env.example` to `frontend/.env.local` and `backend/.env.example` to `backend/.env`, then configure required credentials (see root `.env.example` for the combined reference).
 2. Frontend:
    ```bash
    cd frontend
@@ -54,5 +54,15 @@ See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and b
 3. Backend:
    ```bash
    cd backend
-   # Activate virtual environment and install dependencies (pending pyproject.toml/requirements.txt)
+   # Activate .venv and verify/install dependencies declared in pyproject.toml
    ```
+4. Supabase (Database & Storage):
+   - Project config lives in `supabase/config.toml` and ordered SQL migrations live in `supabase/migrations/` (sole migration source — no Alembic).
+   - Remote migrations are managed via Supabase CLI:
+     ```bash
+     supabase migration list --remote
+     supabase db push --remote --dry-run
+     supabase db advisors --remote --type all --level warn
+     ```
+   - To populate `SUPABASE_DB_URL` in `backend/.env` for direct SQLAlchemy/worker connections (Phase 3+), open the Supabase Dashboard → **Connect** (or **Project Settings → Database → Connection string**) → **URI** (use the **Session pooler** string on IPv4-only networks) and format as `postgresql+psycopg://...`. Never commit credentials.
+   - Note: Backend uses `SUPABASE_SECRET_KEY` (legacy docs refer to `SUPABASE_SERVICE_ROLE_KEY`) and frontend uses `VITE_SUPABASE_PUBLISHABLE_KEY`.

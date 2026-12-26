@@ -28,16 +28,16 @@ Verified against official Sarvam AI documentation (`docs.sarvam.ai`) and PyPI (`
 - **Python SDK (`sarvamai`):** `client.chat.completions(model="sarvam-105b", messages=[...], ...)` (note: native `sarvamai` SDK calls `.completions(...)` directly rather than `.completions.create(...)`).
 - **Structured Outputs:** Supports `response_format={"type": "json_object"}` and `response_format={"type": "json_schema", "json_schema": {...}}`, plus `reasoning_effort` control for hybrid reasoning.
 
-### Python 3.14.3 Compatibility — **UNRESOLVED**
+### Python 3.14.3 Compatibility — **Import Verified; Live API Pending**
 - PyPI metadata for `sarvamai` specifies `Requires-Python: >=3.8, <4.0` (which syntactically permits Python 3.14, though PyPI trove classifiers list up to Python 3.12).
-- **Status:** Unresolved. Runtime installation and wheel compatibility of `sarvamai` on **Python 3.14.3 (Windows 11)** have not yet been tested because dependency installation is deferred to Phase 1/4.
+- **Status:** `sarvamai 0.1.52` is installed in `backend/.venv/` (Python `3.14.3`, Windows 11), and `from sarvamai import SarvamAI` imports cleanly with `speech_to_text_job` and `chat` attributes present in `__init__`. Live API calls and diarization output shape verification remain pending `SARVAM_API_KEY`.
 
 ## 3. Pre-Implementation Verification Checklist
 
 - [x] Verify official model identifiers (`saaras:v4`, `sarvam-105b`).
 - [x] Verify Batch transcription workflow and MP3/WAV/M4A support in official docs.
 - [x] Verify Chat Completions contract and structured JSON output support.
-- [ ] Verify `pip install sarvamai` and import/smoke test on Python `3.14.3` in `backend/.venv/`.
+- [x] Verify `sarvamai` installation and basic `SarvamAI` import on Python `3.14.3` in `backend/.venv/` (`0.1.52`).
 - [ ] Verify exact installed `sarvamai` SDK helper signatures and live diarization JSON output shape using a 5-minute test recording and `SARVAM_API_KEY`.
 
 ## 4. Reliability & Grounding Rules

@@ -1,0 +1,33 @@
+[project]
+name = "kathayantra-backend"
+version = "0.1.0"
+description = "Backend API and background worker for Kathayantra"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.168.5",
+    "httpx>=0.28.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.5",
+    "python-multipart>=0.0.37",
+    "sarvamai>=0.1.52",
+    "sqlalchemy>=2.1.10",
+    "supabase>=2.34.3",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+src = ["."]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
