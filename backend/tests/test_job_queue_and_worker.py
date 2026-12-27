@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,7 +23,7 @@ from app.services.job_queue import (
     recover_expired_leases,
 )
 from app.worker.handlers import JobExecutionResult, JobHandlerError
-from app.worker.runner import ProcessingWorker
+from app.worker.runner import LeaseHeartbeat, ProcessingWorker
 
 
 def _make_pair(
@@ -402,3 +405,231 @@ def test_worker_executes_success_retry_and_isolates_exceptions() -> None:
     worker.request_stop()
     worker.run_forever(install_signals=False)
     assert shutdown_called is True
+
+
+def test_lease_heartbeat_ignores_normal_terminal_completion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    completed_row = SimpleNamespace(
+        status="completed",
+        locked_by=None,
+        locked_at=None,
+        attempts=1,
+    )
+    session = MagicMock()
+    session.execute.return_value.one_or_none.return_value = completed_row
+    lost_event = threading.Event()
+    renew_calls = 0
+
+    def _fake_renew(*_args: object, **_kwargs: object) -> bool:
+        nonlocal renew_calls
+        renew_calls += 1
+        return False
+
+    hb = LeaseHeartbeat(
+        session_factory=MagicMock(return_value=session),
+        job_id=uuid.uuid4(),
+        worker_id="worker-hb",
+        expected_attempt=1,
+        interval_seconds=0.05,
+        lease_lost_event=lost_event,
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="app.worker.runner"),
+        patch("app.worker.runner.renew_job_lease", side_effect=_fake_renew),
+    ):
+        hb.start()
+        assert hb._thread is not None
+        hb._thread.join(timeout=1.5)
+        assert not hb._thread.is_alive()
+
+    assert renew_calls == 1
+    assert not lost_event.is_set()
+    warning_messages = [
+        r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+    ]
+    assert "Lease heartbeat detected lost job ownership" not in warning_messages
+    assert any(
+        r.levelno == logging.DEBUG
+        and r.getMessage() == "Lease heartbeat stopped after job completed"
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_spec", "description"),
+    [
+        (("pending", None, None, 1), "expired_and_requeued"),
+        (("failed", None, None, 1), "expired_and_failed"),
+        (("running", "other-worker", datetime.now(UTC), 2), "reclaimed_by_other"),
+        (("completed", None, None, 2), "completed_by_newer_attempt"),
+        (("completed", "worker-hb", None, 1), "completed_with_locked_by"),
+        (("completed", None, datetime.now(UTC), 1), "completed_with_locked_at"),
+        (None, "job_row_deleted"),
+    ],
+)
+def test_lease_heartbeat_flags_genuine_lease_loss(
+    row_spec: tuple[str, str | None, datetime | None, int] | None,
+    description: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    row = (
+        None
+        if row_spec is None
+        else SimpleNamespace(
+            status=row_spec[0],
+            locked_by=row_spec[1],
+            locked_at=row_spec[2],
+            attempts=row_spec[3],
+        )
+    )
+    session = MagicMock()
+    session.execute.return_value.one_or_none.return_value = row
+    lost_event = threading.Event()
+
+    hb = LeaseHeartbeat(
+        session_factory=MagicMock(return_value=session),
+        job_id=uuid.uuid4(),
+        worker_id="worker-hb",
+        expected_attempt=1,
+        interval_seconds=0.05,
+        lease_lost_event=lost_event,
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.worker.runner"),
+        patch("app.worker.runner.renew_job_lease", return_value=False),
+    ):
+        hb.start()
+        assert lost_event.wait(timeout=1.5) is True, (
+            f"Expected lease loss for {description}"
+        )
+        hb.stop()
+
+    assert any(
+        r.levelno == logging.WARNING
+        and r.getMessage() == "Lease heartbeat detected lost job ownership"
+        for r in caplog.records
+    ), f"Expected warning log for {description}"
+
+
+def test_worker_already_finalized_completion_racing_heartbeat_emits_no_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _rec, job = _make_pair(
+        rec_status="processing",
+        job_status="running",
+        attempts=1,
+        locked_by="worker-race",
+        locked_at=datetime.now(UTC),
+    )
+    db_state = {
+        "status": "running",
+        "locked_by": "worker-race",
+        "locked_at": job.locked_at,
+        "attempts": 1,
+    }
+    tick_seen_after_complete = threading.Event()
+    captured_context: list[object] = []
+
+    def _make_session() -> MagicMock:
+        session = MagicMock()
+        session.execute.return_value.one_or_none.side_effect = lambda: SimpleNamespace(
+            **db_state
+        )
+        return session
+
+    def _fake_renew(*_args: object, **_kwargs: object) -> bool:
+        if db_state["status"] == "running":
+            return True
+        tick_seen_after_complete.set()
+        return False
+
+    def _handler(_s: object, _j: object, ctx: object) -> JobExecutionResult:
+        captured_context.append(ctx)
+        # Simulate atomic commit inside handler before returning to runner.finally.
+        db_state["status"] = "completed"
+        db_state["locked_by"] = None
+        db_state["locked_at"] = None
+        assert tick_seen_after_complete.wait(timeout=1.5) is True
+        return JobExecutionResult(mark_recording_completed=True, already_finalized=True)
+
+    worker = ProcessingWorker(
+        session_factory=_make_session,  # type: ignore[arg-type]
+        worker_id="worker-race",
+        context_handlers={"transcription": _handler},
+        heartbeat_interval_seconds=0.05,
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.worker.runner"),
+        patch("app.worker.runner.recover_expired_leases") as mock_recover,
+        patch("app.worker.runner.claim_next_job", return_value=job),
+        patch("app.worker.runner.renew_job_lease", side_effect=_fake_renew),
+        patch("app.worker.runner.complete_job") as mock_complete,
+    ):
+        mock_recover.return_value = MagicMock(retried_job_ids=(), failed_job_ids=())
+        step = worker.run_once()
+
+    assert step.outcome == "completed"
+    mock_complete.assert_not_called()
+    assert captured_context[0].is_lease_lost() is False  # type: ignore[attr-defined]
+    assert not any(
+        "Lease heartbeat detected lost job ownership" in r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+    )
+
+
+def test_lease_heartbeat_retries_on_transient_error_in_completion_check(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = MagicMock()
+    completed_row = SimpleNamespace(
+        status="completed",
+        locked_by=None,
+        locked_at=None,
+        attempts=1,
+    )
+    session.execute.return_value.one_or_none.side_effect = [
+        RuntimeError("transient db blip"),
+        completed_row,
+    ]
+    lost_event = threading.Event()
+    renew_calls = 0
+
+    def _fake_renew(*_args: object, **_kwargs: object) -> bool:
+        nonlocal renew_calls
+        renew_calls += 1
+        return False
+
+    hb = LeaseHeartbeat(
+        session_factory=MagicMock(return_value=session),
+        job_id=uuid.uuid4(),
+        worker_id="worker-hb",
+        expected_attempt=1,
+        interval_seconds=0.05,
+        lease_lost_event=lost_event,
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="app.worker.runner"),
+        patch("app.worker.runner.renew_job_lease", side_effect=_fake_renew),
+    ):
+        hb.start()
+        assert hb._thread is not None
+        hb._thread.join(timeout=1.5)
+        assert not hb._thread.is_alive()
+
+    assert renew_calls == 2
+    assert session.rollback.called
+    assert not lost_event.is_set()
+    assert any(
+        r.getMessage() == "Lease heartbeat tick failed; will retry"
+        for r in caplog.records
+    )
+    assert not any(
+        r.getMessage() == "Lease heartbeat detected lost job ownership"
+        for r in caplog.records
+    )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -16,7 +17,9 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Integer,
+    Numeric,
     Text,
     UniqueConstraint,
     func,
@@ -175,6 +178,141 @@ class TranscriptSegment(Base):
     end_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     language: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class Topic(Base):
+    """ORM mapping for public.topics."""
+
+    __tablename__ = "topics"
+    __table_args__ = (
+        UniqueConstraint("recording_id", "id", name="topics_recording_id_key"),
+        ForeignKeyConstraint(
+            ["recording_id", "parent_topic_id"],
+            ["public.topics.recording_id", "public.topics.id"],
+            name="topics_parent_same_recording_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("order_index >= 0", name="topics_order_index_check"),
+        CheckConstraint(
+            "parent_topic_id IS NULL OR parent_topic_id <> id",
+            name="topics_no_self_parent_check",
+        ),
+        {"schema": "public"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("public.recordings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    parent_topic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class KnowledgeItem(Base):
+    """ORM mapping for public.knowledge_items."""
+
+    __tablename__ = "knowledge_items"
+    __table_args__ = (
+        UniqueConstraint("recording_id", "id", name="knowledge_items_recording_id_key"),
+        ForeignKeyConstraint(
+            ["recording_id", "topic_id"],
+            ["public.topics.recording_id", "public.topics.id"],
+            name="knowledge_items_topic_same_recording_fkey",
+        ),
+        CheckConstraint(
+            "item_type IN ('fact', 'decision', 'question', 'action_item')",
+            name="knowledge_items_item_type_check",
+        ),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+            name="knowledge_items_confidence_check",
+        ),
+        {"schema": "public"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("public.recordings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    topic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    item_type: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class EvidenceLink(Base):
+    """ORM mapping for public.evidence_links."""
+
+    __tablename__ = "evidence_links"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["recording_id", "transcript_segment_id"],
+            [
+                "public.transcript_segments.recording_id",
+                "public.transcript_segments.id",
+            ],
+            name="evidence_links_segment_same_recording_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["recording_id", "topic_id"],
+            ["public.topics.recording_id", "public.topics.id"],
+            name="evidence_links_topic_same_recording_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["recording_id", "knowledge_item_id"],
+            ["public.knowledge_items.recording_id", "public.knowledge_items.id"],
+            name="evidence_links_item_same_recording_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "(topic_id IS NOT NULL) <> (knowledge_item_id IS NOT NULL)",
+            name="evidence_links_exactly_one_target_check",
+        ),
+        {"schema": "public"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("public.recordings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    topic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    knowledge_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    transcript_segment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

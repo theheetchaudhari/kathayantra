@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.lifecycle import assert_job_transition, assert_recording_transition
 from app.db.models import ApiUsageLog, ProcessingJob, Recording, TranscriptSegment
-from app.services.job_queue import utc_now
+from app.services.job_queue import default_idempotency_key, enqueue_job, utc_now
 from app.services.sarvam_transcription import ParsedTranscription
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,8 @@ def persist_transcription_result(
     parsed: ParsedTranscription,
     payload_updates: dict[str, Any] | None = None,
     mark_recording_completed: bool = True,
+    enqueue_next_stage: str | None = None,
+    next_stage_max_attempts: int = 3,
     now: datetime | None = None,
 ) -> ProcessingJob:
     """Atomically persist transcript segments, metadata, usage log, and job completion.
@@ -144,6 +146,17 @@ def persist_transcription_result(
             status="success",
         )
     )
+
+    if enqueue_next_stage is not None:
+        enqueue_job(
+            session,
+            recording_id=recording_id,
+            stage=enqueue_next_stage,
+            idempotency_key=default_idempotency_key(
+                recording_id, enqueue_next_stage, run=1
+            ),
+            max_attempts=next_stage_max_attempts,
+        )
 
     session.commit()
     session.refresh(job)

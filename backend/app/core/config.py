@@ -21,6 +21,7 @@ SarvamTranscriptionMode = Literal[
     "transcribe", "translate", "verbatim", "translit", "codemix"
 ]
 SarvamTimestampGranularity = Literal["segment", "word"]
+SarvamReasoningEffort = Literal["low", "medium", "high"]
 
 SARVAM_SUPPORTED_LANGUAGE_CODES: frozenset[str] = frozenset(
     {
@@ -169,6 +170,17 @@ class Settings(BaseSettings):
         default=120.0, ge=10.0, le=600.0
     )
 
+    # Sarvam 105B knowledge extraction, merging, and chunking defaults
+    sarvam_knowledge_model: str = Field(
+        default="sarvam-105b", min_length=1, max_length=64
+    )
+    sarvam_knowledge_reasoning_effort: SarvamReasoningEffort | None = "medium"
+    sarvam_knowledge_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    sarvam_knowledge_max_tokens: int = Field(default=8192, ge=512, le=32768)
+    sarvam_knowledge_timeout_seconds: float = Field(default=120.0, ge=10.0, le=600.0)
+    knowledge_chunk_max_tokens: int = Field(default=3000, ge=300, le=16000)
+    knowledge_chunk_overlap_tokens: int = Field(default=300, ge=0, le=4000)
+
     # Background worker and PostgreSQL processing queue defaults
     worker_id: str | None = None
     worker_poll_interval_seconds: float = Field(default=2.0, ge=0.05, le=60.0)
@@ -272,6 +284,28 @@ class Settings(BaseSettings):
             )
         return cleaned
 
+    @field_validator("sarvam_knowledge_model", mode="before")
+    @classmethod
+    def _validate_sarvam_knowledge_model(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("SARVAM_KNOWLEDGE_MODEL must not be empty.")
+            return cleaned
+        return value
+
+    @field_validator("sarvam_knowledge_reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_reasoning_effort(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if not cleaned or cleaned in {"null", "off"}:
+                return None
+            return cleaned
+        return value
+
     @field_validator("sarvam_num_speakers", mode="before")
     @classmethod
     def _empty_num_speakers_to_none(cls, value: object) -> object:
@@ -323,6 +357,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SARVAM_TIMESTAMP_GRANULARITY='word' is not supported with "
                 "SARVAM_TRANSCRIPTION_MODE='translate'."
+            )
+        if self.knowledge_chunk_overlap_tokens >= self.knowledge_chunk_max_tokens:
+            raise ValueError(
+                "KNOWLEDGE_CHUNK_OVERLAP_TOKENS must be < KNOWLEDGE_CHUNK_MAX_TOKENS."
             )
         return self
 
@@ -465,6 +503,10 @@ class Settings(BaseSettings):
             "sarvam_api_key_configured": self.sarvam_api_key is not None,
             "sarvam_transcription_model": self.sarvam_transcription_model,
             "sarvam_transcription_mode": self.sarvam_transcription_mode,
+            "sarvam_knowledge_model": self.sarvam_knowledge_model,
+            "sarvam_knowledge_reasoning_effort": self.sarvam_knowledge_reasoning_effort,
+            "knowledge_chunk_max_tokens": self.knowledge_chunk_max_tokens,
+            "knowledge_chunk_overlap_tokens": self.knowledge_chunk_overlap_tokens,
             "sarvam_language_code": self.sarvam_language_code,
             "sarvam_timestamp_granularity": self.sarvam_timestamp_granularity,
             "sarvam_diarization_enabled": self.sarvam_diarization_enabled,

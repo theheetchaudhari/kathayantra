@@ -9,9 +9,16 @@ import sys
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import dispose_engine, get_session_factory
+from app.services.sarvam_knowledge import SarvamKnowledgeService
 from app.services.sarvam_transcription import SarvamTranscriptionService
 from app.services.storage import SupabaseStorageService
 from app.services.supabase_client import get_supabase_client
+from app.worker.knowledge_handlers import (
+    ChunkingJobHandler,
+    ExtractionJobHandler,
+    MergingJobHandler,
+    ValidationJobHandler,
+)
 from app.worker.runner import ProcessingWorker
 from app.worker.transcription_handler import TranscriptionJobHandler
 
@@ -30,16 +37,35 @@ def build_worker() -> ProcessingWorker:
         bucket_name=settings.storage_bucket_recordings,
     )
     sarvam_service = SarvamTranscriptionService(settings)
+    knowledge_service = SarvamKnowledgeService(settings)
     transcription_handler = TranscriptionJobHandler(
         settings=settings,
         storage_service=storage_service,
         sarvam_service=sarvam_service,
         session_factory=session_factory,
     )
+    chunking_handler = ChunkingJobHandler(settings=settings)
+    extraction_handler = ExtractionJobHandler(
+        settings=settings,
+        knowledge_service=knowledge_service,
+        session_factory=session_factory,
+    )
+    merging_handler = MergingJobHandler(
+        settings=settings,
+        knowledge_service=knowledge_service,
+        session_factory=session_factory,
+    )
+    validation_handler = ValidationJobHandler()
     return ProcessingWorker(
         session_factory=session_factory,
         worker_id=settings.worker_id,
-        context_handlers={"transcription": transcription_handler},
+        context_handlers={
+            "transcription": transcription_handler,
+            "chunking": chunking_handler,
+            "extraction": extraction_handler,
+            "merging": merging_handler,
+            "validation": validation_handler,
+        },
         poll_interval_seconds=settings.worker_poll_interval_seconds,
         lease_timeout_seconds=settings.worker_lease_timeout_seconds,
         heartbeat_interval_seconds=settings.worker_heartbeat_interval_seconds,

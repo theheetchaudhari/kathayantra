@@ -1,6 +1,6 @@
 # Processing Pipeline — Kathayantra
 
-**Status:** Partially Implemented (`transcription` stage complete & live E2E verified in Phase 5 via Sarvam `saaras:v4` Batch API, with `LeaseHeartbeat`, `(status, locked_by, attempts)` fencing, `sarvam_job_id` recovery, and atomic transcript persistence; `chunking`, `extraction`, `merging`, and `validation` stages pending Phase 6)
+**Status:** Implemented & Live Verified (all 5 worker stages — `transcription`, `chunking`, `extraction`, `merging`, `validation` — wired in `app/worker/__main__.py` with atomic stage chaining, `LeaseHeartbeat`, `(status, locked_by, attempts)` fencing, per-chunk caching, single-chunk merge passthrough, deterministic evidence validation, and empty-transcript short-circuit)
 
 ## 1. Asynchronous Pipeline Stages
 

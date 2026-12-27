@@ -331,6 +331,10 @@ class TranscriptionJobHandler:
 
             # Final fencing check before atomic DB commit.
             context.assert_lease_held()
+            should_enqueue_chunking = (
+                bool(parsed.segments) and not parsed.empty_transcript
+            )
+            mark_completed = not should_enqueue_chunking
             persist_transcription_result(
                 session,
                 job_id=job.id,
@@ -338,7 +342,9 @@ class TranscriptionJobHandler:
                 expected_attempt=context.attempt,
                 recording_id=job.recording_id,
                 parsed=parsed,
-                mark_recording_completed=True,
+                mark_recording_completed=mark_completed,
+                enqueue_next_stage="chunking" if should_enqueue_chunking else None,
+                next_stage_max_attempts=self._settings.worker_max_attempts,
             )
             logger.info(
                 "Persisted transcript and completed transcription job",
@@ -352,10 +358,11 @@ class TranscriptionJobHandler:
                     "language_probability": parsed.language_probability,
                     "segment_count": len(parsed.segments),
                     "empty_transcript": parsed.empty_transcript,
+                    "next_stage": "chunking" if should_enqueue_chunking else None,
                 },
             )
             return JobExecutionResult(
-                mark_recording_completed=True,
+                mark_recording_completed=mark_completed,
                 already_finalized=True,
             )
         except LeaseLostError, TranscriptLeaseLostError:

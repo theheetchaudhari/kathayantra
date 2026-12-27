@@ -1,6 +1,6 @@
 # AI Integration — Kathayantra
 
-**Status:** Docs Verified; `saaras:v4` Batch Transcription Live E2E Verified (Phase 5); `sarvam-105b` Runtime Pending Phase 6
+**Status:** Docs & Runtime Live Verified (`saaras:v4` Batch Transcription in Phase 5; `sarvam-105b` Structured Extraction & Merge in Phase 6)
 
 ## 1. Approved AI Services
 
@@ -28,9 +28,15 @@ Verified against official Sarvam AI documentation (`docs.sarvam.ai`) and PyPI (`
 - **Python SDK (`sarvamai`):** `client.chat.completions(model="sarvam-105b", messages=[...], ...)` (note: native `sarvamai` SDK calls `.completions(...)` directly rather than `.completions.create(...)`).
 - **Structured Outputs:** Supports `response_format={"type": "json_object"}` and `response_format={"type": "json_schema", "json_schema": {...}}`, plus `reasoning_effort` control for hybrid reasoning.
 
-### Python 3.14.3 Compatibility — **`saaras:v4` Live E2E Verified; `sarvam-105b` Pending Phase 6**
+### Python 3.14.3 Compatibility — **`saaras:v4` & `sarvam-105b` Live Verified**
 - PyPI metadata for `sarvamai` specifies `Requires-Python: >=3.8, <4.0` (which syntactically permits Python 3.14, though PyPI trove classifiers list up to Python 3.12).
-- **Status:** `sarvamai 0.1.52` is installed in `backend/.venv/` (Python `3.14.3`, Windows 11) and verified end-to-end for `saaras:v4` Batch transcription (private Storage upload, `40` persisted `transcript_segments` rows, and cleanup). During E2E testing, automatic language detection returned `hi-IN` at `0.996` confidence, and one segment contained Odia script; Marathi and Gujarati accuracy are **not** claimed or verified. Workaround: `app/services/sarvam_transcription.py` streams uploads with `httpx.Client.put` and real MIME `Content-Type` because `sarvamai 0.1.52`'s `SpeechToTextJob.upload_files` hardcodes `Content-Type: audio/wav`. Live `sarvam-105b` Chat Completions and diarization-accuracy verification remain pending Phase 6.
+- **Status:** `sarvamai 0.1.52` is installed in `backend/.venv/` (Python `3.14.3`, Windows 11) and verified end-to-end for both `saaras:v4` Batch transcription (private Storage upload, `40` persisted `transcript_segments` rows, and cleanup; `hi-IN` at `0.996` confidence with an Odia-script segment observed; Marathi/Gujarati accuracy not claimed) and `sarvam-105b` Chat Completions extraction + merge (`fallback: False`, `0` dropped evidence refs).
+- **Verified Live Quirks & Mitigations:**
+  1. `SpeechToTextJob.upload_files` hardcodes `Content-Type: audio/wav` → `app/services/sarvam_transcription.py` streams uploads with `httpx.Client.put` and real MIME `Content-Type`.
+  2. `sarvam-105b` HTTP API rejects `reasoning_effort='none'` (HTTP 400; accepts `'low'`, `'medium'`, or `'high'`), so `SarvamReasoningEffort` is restricted to `Literal["low", "medium", "high"]`.
+  3. On `sarvam-105b`, `response_format` (`json_schema` / `json_object`) currently runs with `reasoning_tokens=0` (and emits `"..."` placeholders without a concrete example in the prompt, or transposes UUID characters without aliasing). Including a concrete JSON example in the system prompt and compact segment aliases (`S0`/`S1` for extraction, `E0`/`E1` for merge) resolved deterministically back to UUIDs yielded valid strict JSON (`fallback: False`) in ~2.3–2.7s with zero dropped evidence refs.
+  4. Without `response_format`, `sarvam-105b` spends thousands of tokens in `reasoning_content` (hitting `finish_reason='length'` if `max_tokens` is tight).
+- Diarization output accuracy and Marathi/Gujarati regional-language accuracy remain unverified.
 
 ## 3. Pre-Implementation Verification Checklist
 
@@ -39,7 +45,8 @@ Verified against official Sarvam AI documentation (`docs.sarvam.ai`) and PyPI (`
 - [x] Verify Chat Completions contract and structured JSON output support.
 - [x] Verify `sarvamai` installation and basic `SarvamAI` import on Python `3.14.3` in `backend/.venv/` (`0.1.52`).
 - [x] Verify exact installed `sarvamai 0.1.52` SDK helper signatures and real `saaras:v4` Batch E2E transcription (Storage upload, `40` persisted transcript segments, cleanup; observed `hi-IN` at `0.996` confidence with an Odia-script segment).
-- [ ] Verify live `sarvam-105b` structured-output calls (Phase 6), speaker diarization output accuracy, and regional-language accuracy (Marathi/Gujarati not yet verified).
+- [x] Verify live `sarvam-105b` structured-output extraction & merge calls (Phase 6: `fallback: False`, `0` dropped evidence refs, `json_schema` + concrete example + `S0`/`E0` aliases).
+- [ ] Verify speaker diarization output accuracy and regional-language accuracy (Marathi/Gujarati not yet verified).
 
 ## 4. Reliability & Grounding Rules
 

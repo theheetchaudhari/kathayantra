@@ -15,11 +15,20 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
-from app.db.models import ApiUsageLog, ProcessingJob, Recording, TranscriptSegment
+from app.db.models import (
+    ApiUsageLog,
+    EvidenceLink,
+    KnowledgeItem,
+    ProcessingJob,
+    Recording,
+    Topic,
+    TranscriptSegment,
+)
 from app.db.session import build_engine
 from app.services.job_queue import (
     claim_next_job,
@@ -30,11 +39,32 @@ from app.services.job_queue import (
     renew_job_lease,
     update_job_payload,
 )
+from app.services.knowledge import (
+    KnowledgeLeaseLostError,
+    persist_validation_result,
+    validate_and_normalize_knowledge,
+)
+from app.services.knowledge_prompts import (
+    EXTRACTION_PROMPT_VERSION,
+    MERGE_PROMPT_VERSION,
+    ChunkExtractionPayload,
+    ExtractedItemCandidate,
+    ExtractedTopicCandidate,
+    MergedKnowledgePayload,
+)
+from app.services.sarvam_knowledge import KnowledgeCallResult
 from app.services.sarvam_transcription import ParsedTranscription, TranscriptSegmentData
 from app.services.transcription import (
     TranscriptLeaseLostError,
     persist_transcription_result,
 )
+from app.worker.knowledge_handlers import (
+    ChunkingJobHandler,
+    ExtractionJobHandler,
+    MergingJobHandler,
+    ValidationJobHandler,
+)
+from app.worker.runner import ProcessingWorker
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_DB_INTEGRATION_TESTS") != "1",
@@ -386,6 +416,583 @@ def test_live_postgres_lease_heartbeat_fencing_and_transcript_persistence() -> N
                     text("DELETE FROM public.api_usage_logs WHERE job_id = :jid"),
                     {"jid": job_id},
                 )
+            s.execute(
+                text("DELETE FROM auth.users WHERE id = :id"),
+                {"id": test_user_id},
+            )
+            s.commit()
+        with session_factory() as s:
+            remaining = s.execute(
+                text("SELECT COUNT(*) FROM public.recordings WHERE user_id = :id"),
+                {"id": test_user_id},
+            ).scalar_one()
+            assert remaining == 0
+        engine.dispose()
+
+
+def test_live_postgres_phase6_knowledge_pipeline_fks_and_rls_isolation() -> None:
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.exc import IntegrityError
+
+    settings = get_settings().model_copy(
+        update={
+            "sarvam_api_key": SecretStr("sk_test_live_pg_dummy"),
+            "sarvam_knowledge_model": "sarvam-105b",
+            "knowledge_chunk_max_tokens": 300,
+            "knowledge_chunk_overlap_tokens": 50,
+        }
+    )
+    engine = build_engine(settings.require_database_url(), pool_size=4, max_overflow=2)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    rec_a = uuid.uuid4()
+    rec_b = uuid.uuid4()
+    seg_a1 = uuid.uuid4()
+    seg_a2 = uuid.uuid4()
+    seg_b1 = uuid.uuid4()
+
+    try:
+        with session_factory() as s:
+            for uid, label in ((user_a, "a"), (user_b, "b")):
+                s.execute(
+                    text(
+                        "INSERT INTO auth.users (id, email, aud, role, created_at, updated_at) "
+                        "VALUES (:id, :email, 'authenticated', 'authenticated', NOW(), NOW())"
+                    ),
+                    {"id": uid, "email": f"phase6-{label}-{uid.hex}@example.invalid"},
+                )
+            s.add_all(
+                [
+                    Recording(
+                        id=rec_a,
+                        user_id=user_a,
+                        title="Phase 6 User A Meeting",
+                        storage_path=f"{user_a}/{rec_a}/a.mp3",
+                        original_filename="a.mp3",
+                        mime_type="audio/mpeg",
+                        file_size_bytes=2048,
+                        detected_language="hi-IN",
+                        status="queued",
+                    ),
+                    Recording(
+                        id=rec_b,
+                        user_id=user_b,
+                        title="Phase 6 User B Private",
+                        storage_path=f"{user_b}/{rec_b}/b.mp3",
+                        original_filename="b.mp3",
+                        mime_type="audio/mpeg",
+                        file_size_bytes=2048,
+                        detected_language="en-IN",
+                        status="completed",
+                    ),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    TranscriptSegment(
+                        id=seg_a1,
+                        recording_id=rec_a,
+                        segment_index=0,
+                        speaker_label="SPEAKER_00",
+                        start_ms=0,
+                        end_ms=5000,
+                        text="हम PostgreSQL queue जारी रखेंगे और Phase 6 में evidence validation जोड़ेंगे।",
+                        language="hi-IN",
+                    ),
+                    TranscriptSegment(
+                        id=seg_a2,
+                        recording_id=rec_a,
+                        segment_index=1,
+                        speaker_label="SPEAKER_01",
+                        start_ms=5000,
+                        end_ms=10000,
+                        text="Rahul will verify Sarvam 105B structured JSON output before merge.",
+                        language="en-IN",
+                    ),
+                    TranscriptSegment(
+                        id=seg_b1,
+                        recording_id=rec_b,
+                        segment_index=0,
+                        speaker_label="SPEAKER_00",
+                        start_ms=0,
+                        end_ms=4000,
+                        text="SECRET_USER_B_CONFIDENTIAL_DATA",
+                        language="en-IN",
+                    ),
+                ]
+            )
+            enqueue_job(s, recording_id=rec_a, stage="chunking")
+            s.commit()
+
+        # Mocked deterministic Sarvam 105B output intentionally injects user B's seg_b1
+        # to prove deterministic validation drops cross-tenant references.
+        fake_knowledge = MagicMock()
+        fake_knowledge.model = "sarvam-105b"
+        fake_knowledge.extract_chunk_knowledge.return_value = KnowledgeCallResult(
+            payload=ChunkExtractionPayload(
+                chunk_overview="Team agreed to keep PostgreSQL queue and validate Sarvam 105B JSON.",
+                topics=[
+                    ExtractedTopicCandidate(
+                        temp_id="c0_t1",
+                        parent_temp_id=None,
+                        title="Backend Architecture",
+                        summary="PostgreSQL queue and validation",
+                        order_index=0,
+                        evidence_segment_ids=[str(seg_a1), str(seg_b1)],
+                    ),
+                    ExtractedTopicCandidate(
+                        temp_id="c0_t2",
+                        parent_temp_id="c0_t1",
+                        title="Sarvam 105B Verification",
+                        summary="Structured JSON checks",
+                        order_index=0,
+                        evidence_segment_ids=[str(seg_a2)],
+                    ),
+                ],
+                knowledge_items=[
+                    ExtractedItemCandidate(
+                        item_type="decision",
+                        topic_temp_id="c0_t1",
+                        content="Keep PostgreSQL queue and add evidence validation in Phase 6.",
+                        confidence=0.95,
+                        evidence_segment_ids=[str(seg_a1), str(seg_b1)],
+                    ),
+                    ExtractedItemCandidate(
+                        item_type="action_item",
+                        topic_temp_id="c0_t2",
+                        content="Rahul will verify Sarvam 105B structured JSON output before merge.",
+                        confidence=0.92,
+                        evidence_segment_ids=[str(seg_a2)],
+                    ),
+                    ExtractedItemCandidate(
+                        item_type="fact",
+                        topic_temp_id="c0_t1",
+                        content="Cross-tenant hallucination referencing only User B.",
+                        confidence=0.8,
+                        evidence_segment_ids=[str(seg_b1)],
+                    ),
+                ],
+            ),
+            model="sarvam-105b",
+            prompt_version=EXTRACTION_PROMPT_VERSION,
+            request_id="req-ext-live",
+            input_tokens=220,
+            output_tokens=140,
+        )
+        fake_knowledge.merge_knowledge.return_value = KnowledgeCallResult(
+            payload=MergedKnowledgePayload(
+                overview="Should not be called for single chunk with overview",
+                topics=[],
+                knowledge_items=[],
+            ),
+            model="sarvam-105b",
+            prompt_version=MERGE_PROMPT_VERSION,
+        )
+
+        worker = ProcessingWorker(
+            session_factory=session_factory,
+            worker_id="phase6-live-worker",
+            context_handlers={
+                "chunking": ChunkingJobHandler(settings=settings),
+                "extraction": ExtractionJobHandler(
+                    settings=settings,
+                    knowledge_service=fake_knowledge,
+                    session_factory=session_factory,
+                ),
+                "merging": MergingJobHandler(
+                    settings=settings,
+                    knowledge_service=fake_knowledge,
+                    session_factory=session_factory,
+                ),
+                "validation": ValidationJobHandler(),
+            },
+            heartbeat_interval_seconds=10.0,
+        )
+
+        # Drain all 4 stages: chunking -> extraction -> merging -> validation
+        outcomes = [worker.run_once().outcome for _ in range(4)]
+        assert outcomes == ["completed", "completed", "completed", "completed"]
+        assert worker.run_once().outcome == "idle"
+        fake_knowledge.merge_knowledge.assert_not_called()
+
+        with session_factory() as s:
+            rec_done = s.get(Recording, rec_a)
+            assert rec_done is not None
+            assert rec_done.status == "completed"
+            assert rec_done.overview == (
+                "Team agreed to keep PostgreSQL queue and validate Sarvam 105B JSON."
+            )
+
+            topics = list(
+                s.execute(select(Topic).where(Topic.recording_id == rec_a))
+                .scalars()
+                .all()
+            )
+            assert len(topics) == 2
+            root = next(t for t in topics if t.parent_topic_id is None)
+            child = next(t for t in topics if t.parent_topic_id is not None)
+            assert child.parent_topic_id == root.id
+
+            items = list(
+                s.execute(
+                    select(KnowledgeItem).where(KnowledgeItem.recording_id == rec_a)
+                )
+                .scalars()
+                .all()
+            )
+            # Only 2 grounded items kept; User B-only fact was dropped!
+            assert len(items) == 2
+            assert {i.item_type for i in items} == {"decision", "action_item"}
+
+            ev_links = list(
+                s.execute(
+                    select(EvidenceLink).where(EvidenceLink.recording_id == rec_a)
+                )
+                .scalars()
+                .all()
+            )
+            assert len(ev_links) == 4
+            assert {e.transcript_segment_id for e in ev_links} == {seg_a1, seg_a2}
+            assert seg_b1 not in {e.transcript_segment_id for e in ev_links}
+
+            # Verify validation metrics captured dropped cross-tenant refs
+            val_job = s.execute(
+                select(ProcessingJob).where(
+                    ProcessingJob.recording_id == rec_a,
+                    ProcessingJob.stage == "validation",
+                )
+            ).scalar_one()
+            metrics = (val_job.payload or {})["validation_metrics"]
+            assert metrics["dropped_invalid_evidence_refs"] == 3
+            assert metrics["dropped_unsupported_items"] == 1
+
+            # Verify token usage log persisted
+            usage_rows = list(
+                s.execute(select(ApiUsageLog).where(ApiUsageLog.recording_id == rec_a))
+                .scalars()
+                .all()
+            )
+            assert len(usage_rows) == 1
+            assert usage_rows[0].operation == "knowledge_extraction"
+            assert usage_rows[0].input_tokens == 220
+            assert usage_rows[0].output_tokens == 140
+
+            # DB-level composite FK defense: cross-recording evidence link MUST fail
+            with pytest.raises(IntegrityError):
+                s.add(
+                    EvidenceLink(
+                        recording_id=rec_a,
+                        knowledge_item_id=items[0].id,
+                        transcript_segment_id=seg_b1,
+                    )
+                )
+                s.flush()
+            s.rollback()
+
+            # Stale lease fencing on persist_validation_result MUST raise
+            val_job_ref = s.execute(
+                select(ProcessingJob).where(
+                    ProcessingJob.recording_id == rec_a,
+                    ProcessingJob.stage == "validation",
+                )
+            ).scalar_one()
+            with pytest.raises(KnowledgeLeaseLostError):
+                persist_validation_result(
+                    s,
+                    job_id=val_job_ref.id,
+                    worker_id="wrong-worker",
+                    expected_attempt=99,
+                    recording_id=rec_a,
+                    bundle=validate_and_normalize_knowledge(
+                        MergedKnowledgePayload(overview="x"), []
+                    ),
+                )
+
+        # Verify PostgreSQL RLS cross-tenant isolation as `authenticated`
+        with session_factory() as s:
+            s.execute(text("SET LOCAL ROLE authenticated"))
+            s.execute(
+                text("SELECT set_config('request.jwt.claims', :claims, true)"),
+                {"claims": f'{{"sub":"{user_b}","role":"authenticated"}}'},
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.topics WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.knowledge_items WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.evidence_links WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 0
+            )
+            s.rollback()
+
+        with session_factory() as s:
+            s.execute(text("SET LOCAL ROLE authenticated"))
+            s.execute(
+                text("SELECT set_config('request.jwt.claims', :claims, true)"),
+                {"claims": f'{{"sub":"{user_a}","role":"authenticated"}}'},
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.topics WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 2
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.knowledge_items WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 2
+            )
+            assert (
+                s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.evidence_links WHERE recording_id = :rid"
+                    ),
+                    {"rid": rec_a},
+                ).scalar_one()
+                == 4
+            )
+            s.rollback()
+    finally:
+        with session_factory() as s:
+            s.execute(
+                text(
+                    "DELETE FROM public.api_usage_logs WHERE recording_id IN (:ra, :rb)"
+                ),
+                {"ra": rec_a, "rb": rec_b},
+            )
+            s.execute(
+                text("DELETE FROM auth.users WHERE id IN (:ua, :ub)"),
+                {"ua": user_a, "ub": user_b},
+            )
+            s.commit()
+        with session_factory() as s:
+            rem = s.execute(
+                text(
+                    "SELECT COUNT(*) FROM public.recordings WHERE user_id IN (:ua, :ub)"
+                ),
+                {"ua": user_a, "ub": user_b},
+            ).scalar_one()
+            assert rem == 0
+        engine.dispose()
+
+
+def test_live_postgres_lease_heartbeat_completion_vs_lease_loss(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import threading
+
+    from app.worker.runner import LeaseHeartbeat
+
+    settings = get_settings()
+    engine = build_engine(settings.require_database_url(), pool_size=4, max_overflow=2)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    test_user_id = uuid.uuid4()
+    test_email = f"hb-boundary-{test_user_id.hex}@example.invalid"
+    rec_completed_id = uuid.uuid4()
+    rec_expired_id = uuid.uuid4()
+    rec_reclaimed_id = uuid.uuid4()
+
+    try:
+        with session_factory() as s:
+            s.execute(
+                text(
+                    "INSERT INTO auth.users (id, email, aud, role, created_at, updated_at) "
+                    "VALUES (:id, :email, 'authenticated', 'authenticated', NOW(), NOW())"
+                ),
+                {"id": test_user_id, "email": test_email},
+            )
+            for rid, label in (
+                (rec_completed_id, "completed"),
+                (rec_expired_id, "expired"),
+                (rec_reclaimed_id, "reclaimed"),
+            ):
+                s.add(
+                    Recording(
+                        id=rid,
+                        user_id=test_user_id,
+                        title=f"HB Test {label}",
+                        storage_path=f"{test_user_id}/{rid}/{label}.mp3",
+                        original_filename=f"{label}.mp3",
+                        mime_type="audio/mpeg",
+                        file_size_bytes=1024,
+                        status="queued",
+                    )
+                )
+            s.flush()
+            j_completed, _ = enqueue_job(
+                s, recording_id=rec_completed_id, stage="transcription"
+            )
+            j_expired, _ = enqueue_job(
+                s, recording_id=rec_expired_id, stage="transcription"
+            )
+            j_reclaimed, _ = enqueue_job(
+                s, recording_id=rec_reclaimed_id, stage="transcription"
+            )
+            s.commit()
+            completed_id, expired_id, reclaimed_id = (
+                j_completed.id,
+                j_expired.id,
+                j_reclaimed.id,
+            )
+
+        # Case 1: Normal terminal completion by owning attempt -> NO warning, NO lease_lost
+        with session_factory() as s:
+            j1 = claim_next_job(s, worker_id="hb-worker-a")
+            assert j1 is not None and j1.id == completed_id
+            assert j1.attempts == 1
+            done1 = complete_job(
+                s,
+                job_id=completed_id,
+                worker_id="hb-worker-a",
+                expected_attempt=1,
+                mark_recording_completed=True,
+            )
+            assert done1 is not None and done1.status == "completed"
+
+        lost_completed = threading.Event()
+        hb_completed = LeaseHeartbeat(
+            session_factory=session_factory,
+            job_id=completed_id,
+            worker_id="hb-worker-a",
+            expected_attempt=1,
+            interval_seconds=0.05,
+            lease_lost_event=lost_completed,
+        )
+        with caplog.at_level(logging.DEBUG, logger="app.worker.runner"):
+            hb_completed.start()
+            assert hb_completed._thread is not None
+            hb_completed._thread.join(timeout=2.0)
+            assert not hb_completed._thread.is_alive()
+
+        assert not lost_completed.is_set()
+        assert not any(
+            r.levelno >= logging.WARNING
+            and r.getMessage() == "Lease heartbeat detected lost job ownership"
+            for r in caplog.records
+        )
+
+        # Case 2: Expired & recovered to pending -> genuine lease loss detected
+        with session_factory() as s:
+            j2 = claim_next_job(s, worker_id="hb-worker-a")
+            assert j2 is not None and j2.id == expired_id
+            assert j2.attempts == 1
+            j2.locked_at = datetime.now(UTC) - timedelta(seconds=900)
+            s.commit()
+        with session_factory() as s:
+            recovery = recover_expired_leases(
+                s, lease_timeout_seconds=600, retry_base_delay_seconds=30
+            )
+            assert expired_id in recovery.retried_job_ids
+
+        caplog.clear()
+        lost_expired = threading.Event()
+        hb_expired = LeaseHeartbeat(
+            session_factory=session_factory,
+            job_id=expired_id,
+            worker_id="hb-worker-a",
+            expected_attempt=1,
+            interval_seconds=0.05,
+            lease_lost_event=lost_expired,
+        )
+        with caplog.at_level(logging.WARNING, logger="app.worker.runner"):
+            hb_expired.start()
+            assert lost_expired.wait(timeout=2.0) is True
+            hb_expired.stop()
+
+        assert any(
+            r.levelno == logging.WARNING
+            and r.getMessage() == "Lease heartbeat detected lost job ownership"
+            for r in caplog.records
+        )
+
+        # Case 3: Reclaimed and completed by worker B on attempt 2 -> stale attempt 1 flagged
+        with session_factory() as s:
+            j3 = claim_next_job(s, worker_id="hb-worker-a")
+            assert j3 is not None and j3.id == reclaimed_id
+            assert j3.attempts == 1
+            j3.locked_at = datetime.now(UTC) - timedelta(seconds=900)
+            s.commit()
+        with session_factory() as s:
+            recovery = recover_expired_leases(
+                s, lease_timeout_seconds=600, retry_base_delay_seconds=30
+            )
+            assert reclaimed_id in recovery.retried_job_ids
+        with session_factory() as s:
+            j3_row = s.get(ProcessingJob, reclaimed_id)
+            assert j3_row is not None
+            j3_row.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+            s.commit()
+        with session_factory() as s:
+            j3_b = claim_next_job(s, worker_id="hb-worker-b")
+            assert j3_b is not None and j3_b.id == reclaimed_id
+            assert j3_b.attempts == 2
+            done3 = complete_job(
+                s,
+                job_id=reclaimed_id,
+                worker_id="hb-worker-b",
+                expected_attempt=2,
+                mark_recording_completed=True,
+            )
+            assert done3 is not None and done3.status == "completed"
+
+        caplog.clear()
+        lost_reclaimed = threading.Event()
+        hb_reclaimed = LeaseHeartbeat(
+            session_factory=session_factory,
+            job_id=reclaimed_id,
+            worker_id="hb-worker-a",
+            expected_attempt=1,
+            interval_seconds=0.05,
+            lease_lost_event=lost_reclaimed,
+        )
+        with caplog.at_level(logging.WARNING, logger="app.worker.runner"):
+            hb_reclaimed.start()
+            assert lost_reclaimed.wait(timeout=2.0) is True
+            hb_reclaimed.stop()
+
+        assert any(
+            r.levelno == logging.WARNING
+            and r.getMessage() == "Lease heartbeat detected lost job ownership"
+            for r in caplog.records
+        )
+    finally:
+        with session_factory() as s:
             s.execute(
                 text("DELETE FROM auth.users WHERE id = :id"),
                 {"id": test_user_id},

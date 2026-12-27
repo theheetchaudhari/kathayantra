@@ -12,8 +12,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.db.models import ProcessingJob
 from app.services.job_queue import (
     claim_next_job,
     complete_job,
@@ -22,6 +24,7 @@ from app.services.job_queue import (
     renew_job_lease,
     update_job_payload,
 )
+from app.services.knowledge import KnowledgeLeaseLostError
 from app.services.transcription import TranscriptLeaseLostError
 from app.worker.handlers import (
     ContextJobHandler,
@@ -86,9 +89,28 @@ class LeaseHeartbeat:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=max(1.0, min(5.0, self._interval_seconds + 1.0)))
 
+    def _is_completed_for_attempt(self, session: Session) -> bool:
+        """Return True if this job attempt reached normal terminal completion."""
+        row = session.execute(
+            select(
+                ProcessingJob.status,
+                ProcessingJob.locked_by,
+                ProcessingJob.locked_at,
+                ProcessingJob.attempts,
+            ).where(ProcessingJob.id == self._job_id)
+        ).one_or_none()
+        return (
+            row is not None
+            and row.status == "completed"
+            and row.locked_by is None
+            and row.locked_at is None
+            and row.attempts == self._expected_attempt
+        )
+
     def _run(self) -> None:
         while not self._stop_event.wait(self._interval_seconds):
             session = self._session_factory()
+            completed = False
             try:
                 renewed = renew_job_lease(
                     session,
@@ -96,6 +118,8 @@ class LeaseHeartbeat:
                     worker_id=self._worker_id,
                     expected_attempt=self._expected_attempt,
                 )
+                if not renewed:
+                    completed = self._is_completed_for_attempt(session)
             except Exception as exc:  # noqa: BLE001 - transient DB error retries on next tick
                 session.rollback()
                 logger.warning(
@@ -111,6 +135,16 @@ class LeaseHeartbeat:
                 session.close()
 
             if not renewed:
+                if completed:
+                    logger.debug(
+                        "Lease heartbeat stopped after job completed",
+                        extra={
+                            "worker_id": self._worker_id,
+                            "job_id": str(self._job_id),
+                            "attempt": self._expected_attempt,
+                        },
+                    )
+                    return
                 logger.warning(
                     "Lease heartbeat detected lost job ownership",
                     extra={
@@ -317,7 +351,7 @@ class ProcessingWorker:
                 result = handler(exec_session, job)
             if not result.already_finalized:
                 exec_session.commit()
-        except LeaseLostError, TranscriptLeaseLostError:
+        except LeaseLostError, TranscriptLeaseLostError, KnowledgeLeaseLostError:
             exec_session.rollback()
             logger.warning(
                 "Aborted job execution because worker lease was lost",

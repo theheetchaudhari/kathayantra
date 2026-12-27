@@ -220,9 +220,11 @@ def test_transcription_handler_full_flow_and_temp_file_cleanup() -> None:
         result = handler(session, job, context)
 
     assert result == JobExecutionResult(
-        mark_recording_completed=True, already_finalized=True
+        mark_recording_completed=False, already_finalized=True
     )
     mock_p.assert_called_once()
+    assert mock_p.call_args.kwargs["mark_recording_completed"] is False
+    assert mock_p.call_args.kwargs["enqueue_next_stage"] == "chunking"
     assert patched_payloads[0]["sarvam_job_id"] == "sarvam-job-1"
     assert patched_payloads[0]["sarvam_job_state"] == "created"
     assert patched_payloads[1]["sarvam_job_state"] == "uploaded"
@@ -230,6 +232,51 @@ def test_transcription_handler_full_flow_and_temp_file_cleanup() -> None:
     # Temp directory must be completely removed after upload
     assert len(created_temp_dirs) == 1
     assert not created_temp_dirs[0].exists()
+
+
+def test_transcription_handler_empty_transcript_completes_without_chunking() -> None:
+    rec, job = _make_pair(
+        payload={"sarvam_job_id": "sarvam-empty-1", "sarvam_job_state": "started"}
+    )
+    sarvam = MagicMock()
+    sarvam.model = "saaras:v4"
+    sarvam.get_job_status.return_value = SimpleNamespace(job_state="Completed")
+    sarvam.download_and_parse_output.return_value = ParsedTranscription(
+        sarvam_job_id="sarvam-empty-1",
+        model="saaras:v4",
+        mode="transcribe",
+        timestamp_granularity="segment",
+        diarization_enabled=False,
+        full_transcript="",
+        segments=(),
+        empty_transcript=True,
+    )
+    context = JobContext(
+        worker_id="worker-1",
+        job_id=job.id,
+        recording_id=rec.id,
+        attempt=1,
+        stop_event=threading.Event(),
+    )
+    session = MagicMock()
+    session.get.return_value = rec
+    handler = TranscriptionJobHandler(
+        settings=_make_settings(),
+        storage_service=MagicMock(),
+        sarvam_service=sarvam,
+        session_factory=MagicMock(return_value=MagicMock()),
+    )
+
+    with patch(
+        "app.worker.transcription_handler.persist_transcription_result"
+    ) as mock_p:
+        result = handler(session, job, context)
+
+    assert result == JobExecutionResult(
+        mark_recording_completed=True, already_finalized=True
+    )
+    assert mock_p.call_args.kwargs["mark_recording_completed"] is True
+    assert mock_p.call_args.kwargs["enqueue_next_stage"] is None
 
 
 def test_transcription_handler_resumes_existing_sarvam_job_without_reupload() -> None:
