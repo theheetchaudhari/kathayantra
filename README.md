@@ -30,13 +30,13 @@ kathayantra/
 
 ## Current Status
 
-**Phase:** Phase 2 — Database & Security Implementation (Completed & Verified)  
+**Phase:** Phase 3 — Backend Foundation (Completed & Live-Verified; ready for Phase 4 approval)
 See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and blockers.
 
 ## Tech Stack (Approved)
 
 - **Frontend:** React, Vite, JavaScript/JSX, Tailwind CSS v4, React Router DOM, Lucide React, Zustand, TanStack Query, WaveSurfer.js, Supabase JS SDK, Zod
-- **Backend:** Python, FastAPI, Pydantic, SQLAlchemy, HTTPX, `sarvamai`, Pytest, Ruff
+- **Backend:** Python, FastAPI, Uvicorn, Pydantic, Pydantic Settings, SQLAlchemy 2.x, `psycopg`, HTTPX, Supabase SDK, `sarvamai`, Pytest, Ruff
 - **Database & Storage:** Supabase PostgreSQL, Supabase Storage, Supabase Auth
 - **AI Services:** Sarvam Saaras V4 Batch API (transcription), Sarvam 105B (knowledge generation & QA)
 
@@ -51,11 +51,28 @@ See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and b
    npm install
    npm run dev
    ```
-3. Backend:
-   ```bash
+3. Backend (`backend/`):
+   ```powershell
    cd backend
-   # Activate .venv and verify/install dependencies declared in pyproject.toml
+   # Activate the existing virtual environment (Windows PowerShell)
+   .\.venv\Scripts\Activate.ps1
+
+   # Install dependencies declared in pyproject.toml (includes psycopg[binary])
+   pip install -e ".[dev]"
+
+   # Configure backend/.env from backend/.env.example (never commit real secrets)
+   # Run FastAPI locally
+   uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+
+   # Run tests, lint, and formatting checks
+   pytest -v
+   ruff check app tests
+   ruff format --check app tests
    ```
+   - Available endpoints (Phase 3):
+     - `GET /api/v1/health` — liveness probe (`200 OK`).
+     - `GET /api/v1/ready` — readiness probe (`200 OK` when PostgreSQL + Supabase are reachable; `503 Service Unavailable` otherwise).
+   - Required backend environment variables: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_DB_URL` (Session pooler URI formatted as `postgresql+psycopg://...`). Optional/defaulted: `ENVIRONMENT`, `LOG_LEVEL`, `CORS_ALLOWED_ORIGINS`, `SARVAM_API_KEY`.
 4. Supabase (Database & Storage):
    - Project config lives in `supabase/config.toml` and ordered SQL migrations live in `supabase/migrations/` (sole migration source — no Alembic).
    - Remote migrations are managed via Supabase CLI:

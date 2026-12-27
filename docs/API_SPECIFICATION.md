@@ -1,8 +1,8 @@
 # API Specification — Kathayantra
 
-**Status:** Proposed (not yet implemented)  
-**Base URL:** `/api/v1`  
-**Authentication:** Supabase JWT (`Authorization: Bearer <token>`) on all endpoints except `GET /health`.
+**Status:** Partially Implemented (`GET /api/v1/health` and `GET /api/v1/ready` implemented & verified; all other endpoints proposed/pending)
+**Base URL:** `/api/v1`
+**Authentication:** Supabase JWT (`Authorization: Bearer <token>`) on all protected endpoints (health/readiness endpoints require no auth).
 
 ## 1. Security & Authorization Rules
 
@@ -24,9 +24,40 @@
   ```
 - **Pagination:** List endpoints (`GET /recordings`, `GET /recordings/{recording_id}/transcript`, `GET /recordings/{recording_id}/qa`) accept `limit` (default `50`, max `200`) and `offset` (default `0`), returning `items`, `total`, `limit`, and `offset`.
 
-## 3. Health
+## 3. Health & Readiness (Implemented)
 
-- `GET /health` — Service health check (no auth required).
+- `GET /api/v1/health` — Liveness probe (no auth required). Always returns `200 OK` while the FastAPI process is running:
+  ```json
+  {
+    "status": "ok",
+    "service": "kathayantra-backend",
+    "environment": "development",
+    "version": "0.1.0",
+    "timestamp": "2026-12-26T12:57:01.443272+00:00"
+  }
+  ```
+- `GET /api/v1/ready` — Readiness probe (no auth required). Checks PostgreSQL (`database`) and backend Supabase Storage/service connectivity (`supabase`). Returns `200 OK` when all required checks are `"ok"`, or `503 Service Unavailable` with `"status": "not_ready"` when any check is `"not_configured"` or `"unavailable"`. Never exposes URLs, hostnames, keys, or raw exception text (example from live verification on `2026-12-27`):
+  ```json
+  {
+    "status": "ready",
+    "service": "kathayantra-backend",
+    "timestamp": "2026-12-27T05:51:08.848018+00:00",
+    "checks": {
+      "database": {
+        "status": "ok",
+        "latency_ms": 1664.22,
+        "detail": "Database connection verified."
+      },
+      "supabase": {
+        "status": "ok",
+        "latency_ms": 1353.03,
+        "detail": "Supabase connectivity verified."
+      }
+    }
+  }
+  ```
+
+All responses include `X-Request-ID`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 
 ## 4. Recordings & Upload Handshake
 
