@@ -1,7 +1,7 @@
 # Project Status — Kathayantra
 
 **Last Updated:** 2026-12-27
-**Current Phase:** Phase 3 — Backend Foundation (Complete & Live-Verified; ready for Phase 4 approval)
+**Current Phase:** Phase 4 — Recording Management & Processing Queue (Complete & Verified; ready for Phase 5 approval)
 
 ## Status Summary
 
@@ -10,7 +10,7 @@
 | Repository structure | Completed | Root `AGENTS.md` (authoritative; duplicate `.agents/AGENTS.md` removed), `docs/`, `frontend/`, `backend/`, `supabase/`, `.env.example`, `.gitignore`, `README.md`. Empty `.agents/` directory remains. |
 | Documentation & Architecture Review | Completed | All review findings resolved in `docs/`. `supabase/migrations/` established as sole migration source (no Alembic). |
 | Frontend (`frontend/`) | Foundation Verified | React 19 + Vite 8 + ESLint 10 with core deps installed; `src/lib/supabase.js` initialized & live-verified (Auth health HTTP 200, `getSession()` OK). `npm run lint` and `npm run build` pass. **Missing:** Tailwind CSS v4 (deferred to Phase 2). |
-| Backend (`backend/`) | Phase 3 Complete & Live-Verified | `backend/.venv/` (Python `3.14.3`) has `psycopg[binary] 3.3.11` declared in `pyproject.toml`. FastAPI factory (`app/main.py`), Pydantic Settings (`app/core/config.py`), structured JSON logging with secret redaction (`app/core/logging.py`), centralized error handling (`app/core/errors.py`), SQLAlchemy 2.x engine/session layer (`app/db/session.py`), reusable Supabase client (`app/services/supabase_client.py`), and `GET /api/v1/health` + `GET /api/v1/ready` implemented and live-verified. `pytest` (`31 passed`), `ruff check`, `ruff format --check`, live SQLAlchemy `SELECT 1` over TLS (`pgconn.ssl_in_use = True`), and live uvicorn probes (`GET /api/v1/health` `200`, `GET /api/v1/ready` `200` with `database: ok` and `supabase: ok`) pass. `alembic` remains unused in `.venv`. |
+| Backend (`backend/`) | Phase 4 Complete & Verified | Phase 3 foundation plus Phase 4 ORM models (`recordings`, `processing_jobs`, `api_usage_logs`), Supabase JWT auth (`app/api/auth.py`), lifecycle/sanitization guards (`app/core/lifecycle.py`), private Storage wrapper (`app/services/storage.py`), recording CRUD & 3-phase `complete-upload` handshake (`app/services/recordings.py`, `app/api/routes/recordings.py`), PostgreSQL `FOR UPDATE SKIP LOCKED` queue (`app/services/job_queue.py`), and background worker (`python -m app.worker`, placeholder `transcription` handler only). `pytest`: `57 passed, 1 skipped` (default suite); opt-in live PostgreSQL queue concurrency test: `1 passed`; `python -m app.worker --once`: exit `0` (`idle`, clean pool disposal); `ruff check` & `ruff format --check` clean. |
 | Supabase (`supabase/`) | Phase 2 Complete & Verified | CLI `3.8.0` linked to `kathayantra` (`xajiqyxkaidnoyzywqyl`, Postgres `17.12`, `ap-south-1`). `supabase/config.toml` created and valid. All 4 ordered migrations applied in `supabase/migrations/`: 9 tables, composite FKs, CHECKs, `updated_at` triggers, indexes, RLS + least-privilege grants, private `recordings` bucket (50 MiB, MP3/WAV/M4A MIME allowlist) & scoped `storage.objects` policies. Zero advisor warnings/errors, transactional RLS/storage/integrity suite passed (0 test rows remaining), live `service_role` & `anon` Data API checks passed. `SUPABASE_DB_URL` is configured in `backend/.env` using the Session pooler URI and live-verified via SQLAlchemy + `psycopg`. |
 | Sarvam AI integration | Docs Verified / Import Verified / Live Test Pending | Official model IDs (`saaras:v4`, `sarvam-105b`) and API contracts verified. `sarvamai 0.1.52` installed and imports cleanly on Python `3.14.3` (`SarvamAI` verified). `SARVAM_API_KEY` in `backend/.env` is empty; live API test pending. |
 | Design system | Pending | Awaiting logo, color palette, typography, and visual references from user before Phase 2. |
@@ -69,9 +69,26 @@
    - Live SQLAlchemy + `psycopg` check against Supabase Session pooler (`*.pooler.supabase.com:5432`, PostgreSQL `17.12`, database `postgres`): `SELECT 1` returned `1`, TLS active (`pgconn.ssl_in_use = True`), pool checked out `1` during query / checked in `1` after close, `dispose_engine()` cleared cache to `0`, and `secret_values()` contained decoded, percent-encoded, and normalized DB credentials.
    - Live uvicorn probe: `GET /api/v1/health` returned `200 OK` (with `X-Request-ID`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`); `GET /api/v1/ready` returned `200 OK` (`status: "ready"`, `database: "ok"`, `latency_ms: 1664.22`, `supabase: "ok"`, `latency_ms: 1353.03`); `GET /api/v1/nonexistent` returned `404` standard error envelope; 7 structured JSON log lines with all 3 correlated `request_id` values; zero secrets or DB hostnames leaked in HTTP responses or logs.
 
+## Completed in Phase 4
+
+1. Added SQLAlchemy 2.x ORM mappings (`app/db/models.py`) for `public.recordings`, `public.processing_jobs`, and `public.api_usage_logs` aligned strictly to existing `supabase/migrations/` (zero new migrations required; no Alembic).
+2. Added domain state machine, audio MIME/extension allowlists, filename sanitization, and server-controlled path validation (`app/core/lifecycle.py`).
+3. Added Supabase JWT authentication dependency (`app/api/auth.py`) using `supabase.auth.get_user(jwt=...)` with clean `401` and `503` handling.
+4. Added backend-only private Storage wrapper (`app/services/storage.py`) issuing signed upload URLs without `upsert`, normalizing object metadata, and handling removal/404s safely.
+5. Implemented recording management APIs and lock-free 3-phase upload handshake (`app/schemas/recordings.py`, `app/services/recordings.py`, `app/api/routes/recordings.py`): `POST/GET/DELETE /api/v1/recordings`, `GET /api/v1/recordings/{recording_id}`, `POST /api/v1/recordings/{recording_id}/complete-upload`.
+6. Implemented PostgreSQL processing queue (`app/services/job_queue.py`): idempotent `enqueue_job` (`ON CONFLICT DO NOTHING`), atomic `claim_next_job` (`FOR UPDATE SKIP LOCKED`), bounded exponential backoff, `recover_expired_leases`, and lease-fenced `complete_job` / `fail_job`.
+7. Implemented separate background worker (`app/worker/handlers.py`, `app/worker/runner.py`, `app/worker/__main__.py`) with Phase 4 placeholder `transcription` handler, per-job exception isolation, graceful SIGINT/SIGTERM shutdown, and `--once` mode.
+8. Added `backend/README.md`, updated `backend/.env.example`, and updated architecture/API/plan/decision docs.
+9. Verified results (2026-12-27):
+   - `ruff check app tests`: `All checks passed!`.
+   - `ruff format --check app tests`: `42 files already formatted`.
+   - `pytest -v`: `57 passed, 1 skipped, 1 warning in 4.39s`.
+   - `RUN_DB_INTEGRATION_TESTS=1 pytest -v tests/test_integration_postgres.py` (against Supabase PostgreSQL Session pooler): `1 passed in 4.95s` (verified idempotency, concurrent 2-worker `FOR UPDATE SKIP LOCKED` claims, lease fencing, expired lease recovery, retry backoff gating, terminal failure, and zero residual test rows).
+   - `python -m app.worker --once`: exited `0` with structured JSON logs (`outcome: "idle"`, clean engine pool disposal).
+
 ## Blockers / Pending Decisions
 
-- **User approval** to begin Phase 4 (Backend API & Upload Handshake).
+- **User approval** to begin Phase 5 (Transcription Pipeline with Sarvam `saaras:v4`).
 - **Recommended hardening:** Add explicit `?sslmode=require` to `SUPABASE_DB_URL` in `backend/.env` (TLS is currently negotiated by default and verified active) and percent-encode special characters (e.g., `/`, `@`) directly in the `.env` URI.
 - **Sarvam `SARVAM_API_KEY`** in `backend/.env` for live API smoke tests (Phase 5/6).
 - **User-provided brand/design inputs** for `docs/DESIGN_SYSTEM.md` (before Phase 7 UI work).

@@ -1,6 +1,6 @@
 # API Specification — Kathayantra
 
-**Status:** Partially Implemented (`GET /api/v1/health` and `GET /api/v1/ready` implemented & verified; all other endpoints proposed/pending)
+**Status:** Partially Implemented (`GET /api/v1/health`, `GET /api/v1/ready`, and Phase 4 `/api/v1/recordings` + `complete-upload` endpoints implemented & verified; audio playback URL, status/retry, transcript, knowledge, QA, and export endpoints remain pending)
 **Base URL:** `/api/v1`
 **Authentication:** Supabase JWT (`Authorization: Bearer <token>`) on all protected endpoints (health/readiness endpoints require no auth).
 
@@ -59,28 +59,37 @@
 
 All responses include `X-Request-ID`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 
-## 4. Recordings & Upload Handshake
+## 4. Recordings & Upload Handshake (Phase 4 Implemented)
 
-### Two-Step Direct Upload Flow
-1. `POST /recordings`
-   - **Purpose:** Create a recording record and return a short-lived signed upload URL for private Supabase Storage.
-   - **Request:** `title`, `original_filename`, `mime_type`, `file_size_bytes`.
-   - **Validation:** Allowlist `mime_type` / extension (`MP3`, `WAV`, `M4A`), enforce max upload size (`MAX_UPLOAD_SIZE_MB`, default 50 MB).
-   - **Behavior:** Inserts `recordings` row with `status = 'uploading'` and `storage_path = '{user_id}/{recording_id}/{sanitized_filename}'`, generates signed upload URL via Supabase Storage admin/service client, and returns `recording` + `upload_url`.
-2. **Client Direct Upload:** Frontend uploads the audio file directly to private Supabase Storage using `upload_url`.
-3. `POST /recordings/{recording_id}/complete-upload`
-   - **Purpose:** Verify the uploaded object and enqueue asynchronous processing.
-   - **Checks:**
-     - **Ownership:** Verify `recording.user_id == current_user.id`.
-     - **Idempotency:** If `recording.status` is already `'queued'`, `'processing'`, or `'completed'`, return the current recording/job state (`200 OK`) without creating duplicate jobs.
-     - **Object Existence:** Verify the object at `recording.storage_path` exists in the private `recordings` Storage bucket and passes basic size/type checks. If missing, return `400`/`404` and keep `status = 'uploading'`.
-   - **Behavior:** Updates `recordings.status = 'queued'` and inserts the initial `transcription` job into `processing_jobs` with `idempotency_key = '{recording_id}:transcription:1'`.
-   - **Abandoned Uploads:** Recordings remaining in `'uploading'` past a cleanup TTL never enter the job queue and may be cleaned up safely.
+All `/api/v1/recordings` endpoints require `Authorization: Bearer <supabase-jwt>`. Missing, malformed, or invalid tokens return `401 unauthorized`; upstream Auth outages return `503 service_unavailable`. Missing **and** non-owned recording IDs consistently return `404 recording_not_found` to avoid cross-tenant UUID enumeration.
 
-### Other Recording Endpoints
-- `GET /recordings` — List authenticated user's recordings (paginated).
-- `GET /recordings/{recording_id}` — Fetch recording metadata, `overview`, and processing status.
-- `DELETE /recordings/{recording_id}` — Verify ownership, delete DB record (cascading to child tables via `ON DELETE CASCADE`), and remove the Storage object from the private `recordings` bucket.
+### Implemented Endpoints
+
+1. **`POST /api/v1/recordings`** (`201 Created`)
+   - **Request:**
+     ```json
+     {
+       "title": "System Design Lecture",
+       "original_filename": "lecture 1.mp3",
+       "mime_type": "audio/mpeg",
+       "file_size_bytes": 1048576
+     }
+     ```
+   - **Validation:** Non-empty trimmed strings, allowlisted audio MIME type (`audio/mpeg`, `audio/mp3`, `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/mp4`, `audio/x-m4a`, `audio/m4a`, `audio/aac`), extension matches MIME format family (`.mp3`, `.wav`, `.m4a`), `0 < file_size_bytes <= MAX_UPLOAD_SIZE_MB * 1024 * 1024` (default 50 MiB). Filenames are strictly sanitized (path traversal, control chars, and unsafe symbols removed).
+   - **Behavior:** Inserts `recordings` row with `status = 'uploading'` and server-controlled `storage_path = '{user_id}/{recording_id}/{sanitized_filename}'`, then issues a short-lived signed upload URL (`upsert` disabled so original audio remains immutable). If Storage URL generation fails, performs a compensating delete on the newly inserted `recordings` row.
+   - **Response:** `{ "recording": { ... }, "upload": { "bucket": "recordings", "path": "...", "upload_url": "...", "token": "...", "method": "PUT", "content_type": "audio/mpeg", "max_file_size_bytes": 52428800 } }`. (Note: Supabase Storage controls signed upload URL expiry server-side, default 2 hours.)
+2. **Client Direct Upload:** Frontend uploads binary audio directly to private Supabase Storage using `upload.upload_url` (or `supabase.storage.from(bucket).uploadToSignedUrl(path, token, file)`). Audio bytes never proxy through FastAPI.
+3. **`POST /api/v1/recordings/{recording_id}/complete-upload`** (`200 OK`)
+   - **3-Phase Safe Flow (no DB row lock held across Storage HTTP I/O):**
+     1. Read recording (ownership check); if already `queued`, `processing`, or `completed`, return existing recording + `transcription` job with `already_completed: true`. If `failed`, return `409 invalid_state_transition`.
+     2. Call private Storage `info()` for `recording.storage_path`. Missing object returns `404 storage_object_not_found`; zero/missing size returns `400 invalid_audio_file`; oversized returns `400 file_too_large`; disallowed content type returns `400 unsupported_audio_format`; cross-family MIME mismatch returns `400 mime_type_mismatch`. Invalid uploads leave `recording.status = 'uploading'`.
+     3. Inside a locked transaction (`FOR UPDATE`), re-check status, transition `recordings.status = 'queued'`, update `file_size_bytes` to the authoritative Storage size, and idempotently enqueue `processing_jobs` (`stage = 'transcription'`, `idempotency_key = '{recording_id}:transcription:1'`).
+   - **Response:** `{ "recording": { ... }, "job": { "id": "...", "recording_id": "...", "stage": "transcription", "status": "pending", "attempts": 0, "max_attempts": 3, ... }, "already_completed": false }`.
+4. **`GET /api/v1/recordings`** (`200 OK`) — Paginated list (`limit` default `50`, `1–200`; `offset` default `0`, `>= 0`) ordered `created_at DESC, id DESC`, returning `{ "items": [...], "total": ..., "limit": ..., "offset": ... }`.
+5. **`GET /api/v1/recordings/{recording_id}`** (`200 OK`) — Retrieve owned recording metadata, `overview`, and status.
+6. **`DELETE /api/v1/recordings/{recording_id}`** (`204 No Content`) — Delete owned DB row (cascading to child tables) and attempt best-effort removal from private Storage. If Storage removal fails after DB commit, logs an orphaned `storage_path` warning for cleanup rather than failing the committed delete.
+
+### Planned (Not Yet Implemented)
 - `GET /recordings/{recording_id}/audio-url` — Verify ownership and return a short-lived signed download URL for private playback.
 
 ## 5. Processing

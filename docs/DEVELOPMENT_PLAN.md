@@ -1,6 +1,6 @@
 # Development Plan — Kathayantra
 
-**Status:** Active (Phase 3 — Backend Foundation Completed & Live-Verified; ready for Phase 4 approval)
+**Status:** Active (Phase 4 — Recording Management & Processing Queue Implemented; ready for Phase 5 approval)
 
 ## Phases
 
@@ -10,7 +10,7 @@
 | 1 | Environment & Connectivity Setup | Frontend/backend scaffolds, `pyproject.toml`, Supabase CLI link, client connectivity verification | Completed |
 | 2 | Database & Security Implementation | `supabase/config.toml`, 4 SQL migrations in `supabase/migrations/`, 9 tables + composite FKs + CHECKs + indexes, RLS + explicit grants, private `recordings` bucket & policies, verification tests | Completed |
 | 3 | Backend Foundation | FastAPI app factory, Pydantic Settings, structured JSON logging & secret redaction, centralized error handling, CORS & security middleware, SQLAlchemy 2.x + `psycopg[binary]` engine/session layer, reusable Supabase client, `GET /api/v1/health` & `GET /api/v1/ready`, pytest & Ruff checks, live PostgreSQL & Supabase readiness verification | Completed |
-| 4 | Backend API & Upload Handshake | SQLAlchemy ORM models, Supabase JWT auth middleware, two-step signed-URL upload (`POST /recordings` + `complete-upload`), recording CRUD, playback signed URLs | Pending |
+| 4 | Recording Management & Processing Queue | SQLAlchemy ORM models (`recordings`, `processing_jobs`, `api_usage_logs`), Supabase JWT auth dependency, state transition guards, two-step signed-URL upload (`POST /recordings` + `complete-upload`), recording CRUD, PostgreSQL `FOR UPDATE SKIP LOCKED` queue with retries/backoff/lease recovery, separate background worker with Phase 4 placeholder handler, unit + live PG concurrency verification | Completed |
 | 5 | Transcription Pipeline | Worker loop (`FOR UPDATE SKIP LOCKED`), lease/retry handling, Sarvam `saaras:v4` Batch API integration (5-min test) | Pending |
 | 6 | Knowledge Extraction & Validation | Chunking, Sarvam `sarvam-105b` structured extraction, global merge, `recordings.overview`, deterministic evidence validation | Pending |
 | 7 | Frontend Foundation, Knowledge Explorer & Audio Sync | Install Tailwind CSS v4, apply approved design tokens, auth/routing shell, hierarchical topic UI, WaveSurfer.js playback, jump-to-timestamp evidence links | Pending |

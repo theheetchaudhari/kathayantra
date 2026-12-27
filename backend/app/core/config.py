@@ -112,6 +112,20 @@ class Settings(BaseSettings):
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
     supabase_health_timeout_seconds: float = Field(default=5.0, ge=0.5, le=30.0)
 
+    # Storage and upload handshake defaults
+    storage_bucket_recordings: str = Field(
+        default="recordings", min_length=1, max_length=63
+    )
+    max_upload_size_mb: int = Field(default=50, ge=1, le=500)
+
+    # Background worker and PostgreSQL processing queue defaults
+    worker_id: str | None = None
+    worker_poll_interval_seconds: float = Field(default=2.0, ge=0.05, le=60.0)
+    worker_lease_timeout_seconds: int = Field(default=600, ge=10, le=7200)
+    worker_max_attempts: int = Field(default=3, ge=1, le=10)
+    worker_retry_base_delay_seconds: int = Field(default=30, ge=1, le=3600)
+    worker_retry_max_delay_seconds: int = Field(default=900, ge=1, le=86400)
+
     @field_validator("environment", mode="before")
     @classmethod
     def _normalize_environment(cls, value: object) -> object:
@@ -151,6 +165,16 @@ class Settings(BaseSettings):
             return cleaned if cleaned else None
         return value
 
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def _empty_worker_id_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned if cleaned else None
+        return value
+
     @field_validator("supabase_db_url", mode="before")
     @classmethod
     def _validate_db_url(cls, value: object) -> object:
@@ -182,7 +206,16 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Wildcard '*' cannot be combined with explicit CORS origins."
                 )
+        if self.worker_retry_max_delay_seconds < self.worker_retry_base_delay_seconds:
+            raise ValueError(
+                "WORKER_RETRY_MAX_DELAY_SECONDS must be >= WORKER_RETRY_BASE_DELAY_SECONDS."
+            )
         return self
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        """Return the maximum permitted audio upload size in bytes."""
+        return self.max_upload_size_mb * 1024 * 1024
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -304,6 +337,11 @@ class Settings(BaseSettings):
             "supabase_secret_key_configured": self.supabase_secret_key is not None,
             "supabase_db_url_configured": self.supabase_db_url is not None,
             "sarvam_api_key_configured": self.sarvam_api_key is not None,
+            "storage_bucket_recordings": self.storage_bucket_recordings,
+            "max_upload_size_mb": self.max_upload_size_mb,
+            "worker_poll_interval_seconds": self.worker_poll_interval_seconds,
+            "worker_lease_timeout_seconds": self.worker_lease_timeout_seconds,
+            "worker_max_attempts": self.worker_max_attempts,
         }
 
 

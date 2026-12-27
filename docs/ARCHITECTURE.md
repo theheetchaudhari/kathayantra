@@ -1,6 +1,6 @@
 # Architecture — Kathayantra
 
-**Status:** Approved; Phase 2 Database, RLS & Storage schema implemented and applied to Supabase Cloud (`xajiqyxkaidnoyzywqyl`). Phase 3 Backend Foundation completed and live-verified (FastAPI app, settings, logging, error handling, SQLAlchemy/`psycopg` engine & session layer with live PostgreSQL TLS check, Supabase service client, health/readiness endpoints); domain API routes & worker implementation pending.
+**Status:** Approved; Phase 2 Database, RLS & Storage schema applied to Supabase Cloud (`xajiqyxkaidnoyzywqyl`). Phase 3 Backend Foundation and Phase 4 Recording Management & PostgreSQL Processing Queue implemented and verified (Sarvam AI pipeline integration pending in Phase 5+).
 
 ## 1. Architectural Style
 
@@ -67,7 +67,13 @@ Abandoned uploads (recordings left in `'uploading'` past a cleanup TTL) do not t
 - `app/db/session.py`: SQLAlchemy 2.x engine (`psycopg` driver, `pool_pre_ping=True`, `hide_parameters=True`, configurable pooling/timeouts), `get_db()` session dependency, `dispose_engine()`, and `check_database_health()`. Schema migrations remain exclusively in `supabase/migrations/`.
 - `app/services/supabase_client.py`: Cached backend-only Supabase client backed by `Settings` with explicit timeouts and `check_supabase_health()`.
 - `app/schemas/`: Pydantic models for error envelopes (`common.py`) and health/readiness (`health.py`).
-- `app/api/`: `/api/v1` router (`router.py`), shared dependencies (`dependencies.py`), and `routes/health.py` (`GET /api/v1/health`, `GET /api/v1/ready`).
+- `app/api/`: `/api/v1` router (`router.py`), shared dependencies (`dependencies.py`), Supabase JWT auth (`auth.py`), `routes/health.py` (`GET /api/v1/health`, `GET /api/v1/ready`), and `routes/recordings.py` (`POST/GET/DELETE /api/v1/recordings`, `POST /api/v1/recordings/{recording_id}/complete-upload`).
+- `app/db/models.py`: SQLAlchemy 2.x ORM mappings for `public.recordings`, `public.processing_jobs`, and `public.api_usage_logs` (aligned to `supabase/migrations/`; never calls `create_all()`).
+- `app/core/lifecycle.py`: State transition matrices (`recordings`, `processing_jobs`), MIME/extension allowlists, filename sanitization, server-controlled `{user_id}/{recording_id}/{filename}` path validation, and error message sanitization.
+- `app/services/storage.py`: `SupabaseStorageService` wrapper for private bucket signed upload URLs (no upsert), object metadata normalization, and removal.
+- `app/services/job_queue.py`: PostgreSQL-backed queue service using `FOR UPDATE SKIP LOCKED`, `INSERT ... ON CONFLICT DO NOTHING` idempotency, exponential backoff, lease fencing, and expired lease recovery.
+- `app/services/recordings.py`: Recording CRUD, compensating cleanup on signed-URL failure, best-effort Storage cleanup on delete, and lock-free 3-phase `complete-upload` handshake.
+- `app/worker/`: Dedicated background worker (`python -m app.worker`, optional `--once`) with `handlers.py` (Phase 4 placeholder handler only — no Sarvam), `runner.py` (recovery, per-job isolation, graceful shutdown), and `__main__.py`.
 
 ## 6. Unresolved Decisions
 
