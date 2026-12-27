@@ -1,6 +1,6 @@
 # Processing Pipeline — Kathayantra
 
-**Status:** Approved Design (not yet implemented)
+**Status:** Partially Implemented (`transcription` stage complete & live E2E verified in Phase 5 via Sarvam `saaras:v4` Batch API, with `LeaseHeartbeat`, `(status, locked_by, attempts)` fencing, `sarvam_job_id` recovery, and atomic transcript persistence; `chunking`, `extraction`, `merging`, and `validation` stages pending Phase 6)
 
 ## 1. Asynchronous Pipeline Stages
 

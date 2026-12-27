@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -216,3 +217,171 @@ class SupabaseStorageService:
             ) from None
 
         return bool(result)
+
+    def download_object_to_file(
+        self,
+        storage_path: str,
+        destination_path: Path,
+        *,
+        max_bytes: int,
+        timeout_seconds: float = 120.0,
+        signed_url_expires_in_seconds: int = 300,
+        http_client: httpx.Client | None = None,
+    ) -> int:
+        """Stream a private Storage object directly to disk without exposing URLs.
+
+        Returns the exact number of bytes written. Removes any partial file on error.
+        Raises AppError with HTTP status codes distinguishing permanent (400/404)
+        vs transient (503) failures.
+        """
+        validate_storage_path(storage_path)
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be > 0")
+
+        try:
+            signed_response = self._client.storage.from_(
+                self._bucket_name
+            ).create_signed_url(
+                storage_path,
+                expires_in=signed_url_expires_in_seconds,
+            )
+        except StorageApiError as exc:
+            if _is_not_found_error(exc):
+                raise AppError(
+                    status_code=404,
+                    code="storage_object_not_found",
+                    message="Audio file was not found in private storage.",
+                ) from None
+            logger.warning(
+                "Failed to create signed download URL",
+                extra={
+                    "bucket": self._bucket_name,
+                    "storage_path": storage_path,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise AppError(
+                status_code=503,
+                code="storage_unavailable",
+                message="Could not retrieve audio file from storage.",
+            ) from None
+        except (StorageException, httpx.HTTPError, OSError) as exc:
+            logger.warning(
+                "Signed download URL request failed",
+                extra={
+                    "bucket": self._bucket_name,
+                    "storage_path": storage_path,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise AppError(
+                status_code=503,
+                code="storage_unavailable",
+                message="Could not retrieve audio file from storage.",
+            ) from None
+
+        signed_url = (
+            signed_response.get("signed_url") or signed_response.get("signedUrl")
+            if isinstance(signed_response, dict)
+            else None
+        )
+        if not isinstance(signed_url, str) or not signed_url.startswith(
+            ("http://", "https://")
+        ):
+            logger.warning(
+                "Supabase Storage returned invalid signed download URL payload",
+                extra={"bucket": self._bucket_name, "storage_path": storage_path},
+            )
+            raise AppError(
+                status_code=503,
+                code="storage_unavailable",
+                message="Storage returned an invalid download URL response.",
+            )
+
+        timeout = httpx.Timeout(timeout_seconds, connect=min(15.0, timeout_seconds))
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        bytes_written = 0
+
+        try:
+            owns_client = http_client is None
+            client = (
+                http_client
+                if http_client is not None
+                else httpx.Client(timeout=timeout, follow_redirects=True)
+            )
+            try:
+                with client.stream("GET", signed_url, timeout=timeout) as response:
+                    if response.status_code == 404:
+                        raise AppError(
+                            status_code=404,
+                            code="storage_object_not_found",
+                            message="Audio file was not found in private storage.",
+                        )
+                    if response.status_code >= 500 or response.status_code == 429:
+                        raise AppError(
+                            status_code=503,
+                            code="storage_unavailable",
+                            message="Private storage temporarily failed to serve audio.",
+                        )
+                    if response.status_code >= 400:
+                        raise AppError(
+                            status_code=400,
+                            code="storage_download_rejected",
+                            message="Private storage rejected audio download request.",
+                        )
+
+                    content_length_raw = response.headers.get("content-length")
+                    if (
+                        content_length_raw
+                        and content_length_raw.isdigit()
+                        and int(content_length_raw) > max_bytes
+                    ):
+                        raise AppError(
+                            status_code=400,
+                            code="file_too_large",
+                            message="Audio file exceeds maximum allowed size.",
+                        )
+
+                    with destination_path.open("wb") as handle:
+                        for chunk in response.iter_bytes(chunk_size=65_536):
+                            if not chunk:
+                                continue
+                            bytes_written += len(chunk)
+                            if bytes_written > max_bytes:
+                                raise AppError(
+                                    status_code=400,
+                                    code="file_too_large",
+                                    message="Audio file exceeds maximum allowed size.",
+                                )
+                            handle.write(chunk)
+            finally:
+                if owns_client:
+                    client.close()
+        except AppError:
+            destination_path.unlink(missing_ok=True)
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            destination_path.unlink(missing_ok=True)
+            logger.warning(
+                "Streaming download from private Storage failed",
+                extra={
+                    "bucket": self._bucket_name,
+                    "storage_path": storage_path,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise AppError(
+                status_code=503,
+                code="storage_unavailable",
+                message="Network error while downloading audio from storage.",
+            ) from None
+
+        if bytes_written <= 0:
+            destination_path.unlink(missing_ok=True)
+            raise AppError(
+                status_code=400,
+                code="invalid_audio_file",
+                message="Downloaded audio file is empty.",
+            )
+
+        return bytes_written

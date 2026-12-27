@@ -22,7 +22,18 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1" + _REDACTED,
     ),
     (re.compile(r"(?i)(apikey\s*[:=]\s*)[^\s,;\"']+"), r"\1" + _REDACTED),
+    (
+        re.compile(
+            r"(?i)(api[-_]subscription[-_]key['\"]?\s*[:=]\s*['\"]?)[^\s,;\"']+"
+        ),
+        r"\1" + _REDACTED,
+    ),
+    (
+        re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)[^\s,;\"']+"),
+        r"\1" + _REDACTED,
+    ),
     (re.compile(r"(?i)(sb_secret_)[A-Za-z0-9_\-]+"), r"\1" + _REDACTED),
+    (re.compile(r"\b(sk_)[A-Za-z0-9_\-]{8,}"), r"\1" + _REDACTED),
     (
         re.compile(
             r"(?i)(postgres(?:ql(?:\+psycopg)?)?://[^:/\s]+:)[^\s\"']+(@[A-Za-z0-9._\-\[\]:]+(?=[/?#\s\"',;)]|$))"

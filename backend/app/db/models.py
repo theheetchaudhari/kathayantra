@@ -131,6 +131,55 @@ class ProcessingJob(Base):
     )
 
 
+class TranscriptSegment(Base):
+    """ORM mapping for public.transcript_segments."""
+
+    __tablename__ = "transcript_segments"
+    __table_args__ = (
+        UniqueConstraint(
+            "recording_id",
+            "segment_index",
+            name="transcript_segments_recording_index_key",
+        ),
+        UniqueConstraint(
+            "recording_id",
+            "id",
+            name="transcript_segments_recording_id_key",
+        ),
+        CheckConstraint(
+            "segment_index >= 0",
+            name="transcript_segments_segment_index_check",
+        ),
+        CheckConstraint(
+            "start_ms >= 0",
+            name="transcript_segments_start_ms_check",
+        ),
+        CheckConstraint(
+            "end_ms >= start_ms",
+            name="transcript_segments_end_ms_check",
+        ),
+        {"schema": "public"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("public.recordings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    segment_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    speaker_label: Mapped[str | None] = mapped_column(Text, nullable=True)
+    start_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class ApiUsageLog(Base):
     """ORM mapping for public.api_usage_logs."""
 

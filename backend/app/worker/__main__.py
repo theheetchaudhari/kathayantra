@@ -9,7 +9,11 @@ import sys
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import dispose_engine, get_session_factory
+from app.services.sarvam_transcription import SarvamTranscriptionService
+from app.services.storage import SupabaseStorageService
+from app.services.supabase_client import get_supabase_client
 from app.worker.runner import ProcessingWorker
+from app.worker.transcription_handler import TranscriptionJobHandler
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +25,24 @@ def build_worker() -> ProcessingWorker:
     configure_logging(level=settings.log_level, secrets=secrets)
     settings.require_database_url()
     session_factory = get_session_factory()
+    storage_service = SupabaseStorageService(
+        get_supabase_client(),
+        bucket_name=settings.storage_bucket_recordings,
+    )
+    sarvam_service = SarvamTranscriptionService(settings)
+    transcription_handler = TranscriptionJobHandler(
+        settings=settings,
+        storage_service=storage_service,
+        sarvam_service=sarvam_service,
+        session_factory=session_factory,
+    )
     return ProcessingWorker(
         session_factory=session_factory,
         worker_id=settings.worker_id,
+        context_handlers={"transcription": transcription_handler},
         poll_interval_seconds=settings.worker_poll_interval_seconds,
         lease_timeout_seconds=settings.worker_lease_timeout_seconds,
+        heartbeat_interval_seconds=settings.worker_heartbeat_interval_seconds,
         retry_base_delay_seconds=settings.worker_retry_base_delay_seconds,
         retry_max_delay_seconds=settings.worker_retry_max_delay_seconds,
         secrets=secrets,

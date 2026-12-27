@@ -1,6 +1,6 @@
 # AI Integration — Kathayantra
 
-**Status:** Docs Verified; Runtime & Credentials Pending
+**Status:** Docs Verified; `saaras:v4` Batch Transcription Live E2E Verified (Phase 5); `sarvam-105b` Runtime Pending Phase 6
 
 ## 1. Approved AI Services
 
@@ -28,9 +28,9 @@ Verified against official Sarvam AI documentation (`docs.sarvam.ai`) and PyPI (`
 - **Python SDK (`sarvamai`):** `client.chat.completions(model="sarvam-105b", messages=[...], ...)` (note: native `sarvamai` SDK calls `.completions(...)` directly rather than `.completions.create(...)`).
 - **Structured Outputs:** Supports `response_format={"type": "json_object"}` and `response_format={"type": "json_schema", "json_schema": {...}}`, plus `reasoning_effort` control for hybrid reasoning.
 
-### Python 3.14.3 Compatibility — **Import Verified; Live API Pending**
+### Python 3.14.3 Compatibility — **`saaras:v4` Live E2E Verified; `sarvam-105b` Pending Phase 6**
 - PyPI metadata for `sarvamai` specifies `Requires-Python: >=3.8, <4.0` (which syntactically permits Python 3.14, though PyPI trove classifiers list up to Python 3.12).
-- **Status:** `sarvamai 0.1.52` is installed in `backend/.venv/` (Python `3.14.3`, Windows 11), and `from sarvamai import SarvamAI` imports cleanly with `speech_to_text_job` and `chat` attributes present in `__init__`. Live API calls and diarization output shape verification remain pending `SARVAM_API_KEY`.
+- **Status:** `sarvamai 0.1.52` is installed in `backend/.venv/` (Python `3.14.3`, Windows 11) and verified end-to-end for `saaras:v4` Batch transcription (private Storage upload, `40` persisted `transcript_segments` rows, and cleanup). During E2E testing, automatic language detection returned `hi-IN` at `0.996` confidence, and one segment contained Odia script; Marathi and Gujarati accuracy are **not** claimed or verified. Workaround: `app/services/sarvam_transcription.py` streams uploads with `httpx.Client.put` and real MIME `Content-Type` because `sarvamai 0.1.52`'s `SpeechToTextJob.upload_files` hardcodes `Content-Type: audio/wav`. Live `sarvam-105b` Chat Completions and diarization-accuracy verification remain pending Phase 6.
 
 ## 3. Pre-Implementation Verification Checklist
 
@@ -38,7 +38,8 @@ Verified against official Sarvam AI documentation (`docs.sarvam.ai`) and PyPI (`
 - [x] Verify Batch transcription workflow and MP3/WAV/M4A support in official docs.
 - [x] Verify Chat Completions contract and structured JSON output support.
 - [x] Verify `sarvamai` installation and basic `SarvamAI` import on Python `3.14.3` in `backend/.venv/` (`0.1.52`).
-- [ ] Verify exact installed `sarvamai` SDK helper signatures and live diarization JSON output shape using a 5-minute test recording and `SARVAM_API_KEY`.
+- [x] Verify exact installed `sarvamai 0.1.52` SDK helper signatures and real `saaras:v4` Batch E2E transcription (Storage upload, `40` persisted transcript segments, cleanup; observed `hi-IN` at `0.996` confidence with an Odia-script segment).
+- [ ] Verify live `sarvam-105b` structured-output calls (Phase 6), speaker diarization output accuracy, and regional-language accuracy (Marathi/Gujarati not yet verified).
 
 ## 4. Reliability & Grounding Rules
 

@@ -1,6 +1,6 @@
 # API Specification — Kathayantra
 
-**Status:** Partially Implemented (`GET /api/v1/health`, `GET /api/v1/ready`, and Phase 4 `/api/v1/recordings` + `complete-upload` endpoints implemented & verified; audio playback URL, status/retry, transcript, knowledge, QA, and export endpoints remain pending)
+**Status:** Partially Implemented (`GET /api/v1/health`, `GET /api/v1/ready`, and Phase 4 `/api/v1/recordings` + `complete-upload` endpoints implemented & verified; Phase 5 worker processes queued `transcription` jobs via Sarvam Saaras V4 Batch API; audio playback URL, status/retry, transcript, knowledge, QA, and export HTTP endpoints remain pending)
 **Base URL:** `/api/v1`
 **Authentication:** Supabase JWT (`Authorization: Bearer <token>`) on all protected endpoints (health/readiness endpoints require no auth).
 

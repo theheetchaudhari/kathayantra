@@ -30,7 +30,7 @@ kathayantra/
 
 ## Current Status
 
-**Phase:** Phase 3 — Backend Foundation (Completed & Live-Verified; ready for Phase 4 approval)
+**Phase:** Phase 5 — Sarvam Saaras V4 Transcription Integration (Completed & Live E2E Verified; ready for Phase 6 approval)
 See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for detailed progress and blockers.
 
 ## Tech Stack (Approved)

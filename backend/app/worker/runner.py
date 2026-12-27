@@ -19,10 +19,16 @@ from app.services.job_queue import (
     complete_job,
     fail_job,
     recover_expired_leases,
+    renew_job_lease,
+    update_job_payload,
 )
+from app.services.transcription import TranscriptLeaseLostError
 from app.worker.handlers import (
+    ContextJobHandler,
+    JobContext,
     JobHandler,
     JobHandlerError,
+    LeaseLostError,
     build_default_handlers,
 )
 
@@ -45,6 +51,78 @@ class WorkerStepResult:
     outcome: str = "idle"  # "idle" | "completed" | "retried" | "failed" | "lease_lost"
 
 
+class LeaseHeartbeat:
+    """Background daemon thread that renews a claimed job lease periodically."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: sessionmaker[Session],
+        job_id: Any,
+        worker_id: str,
+        expected_attempt: int,
+        interval_seconds: float,
+        lease_lost_event: threading.Event,
+    ) -> None:
+        self._session_factory = session_factory
+        self._job_id = job_id
+        self._worker_id = worker_id
+        self._expected_attempt = expected_attempt
+        self._interval_seconds = max(0.05, interval_seconds)
+        self._lease_lost_event = lease_lost_event
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"lease-heartbeat-{self._job_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=max(1.0, min(5.0, self._interval_seconds + 1.0)))
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval_seconds):
+            session = self._session_factory()
+            try:
+                renewed = renew_job_lease(
+                    session,
+                    job_id=self._job_id,
+                    worker_id=self._worker_id,
+                    expected_attempt=self._expected_attempt,
+                )
+            except Exception as exc:  # noqa: BLE001 - transient DB error retries on next tick
+                session.rollback()
+                logger.warning(
+                    "Lease heartbeat tick failed; will retry",
+                    extra={
+                        "worker_id": self._worker_id,
+                        "job_id": str(self._job_id),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                continue
+            finally:
+                session.close()
+
+            if not renewed:
+                logger.warning(
+                    "Lease heartbeat detected lost job ownership",
+                    extra={
+                        "worker_id": self._worker_id,
+                        "job_id": str(self._job_id),
+                        "attempt": self._expected_attempt,
+                    },
+                )
+                self._lease_lost_event.set()
+                return
+
+
 class ProcessingWorker:
     """PostgreSQL-backed background worker consuming public.processing_jobs."""
 
@@ -54,8 +132,10 @@ class ProcessingWorker:
         session_factory: sessionmaker[Session],
         worker_id: str | None = None,
         handlers: Mapping[str, JobHandler] | None = None,
+        context_handlers: Mapping[str, ContextJobHandler] | None = None,
         poll_interval_seconds: float = 2.0,
         lease_timeout_seconds: int = 600,
+        heartbeat_interval_seconds: float | None = None,
         retry_base_delay_seconds: int = 30,
         retry_max_delay_seconds: int = 900,
         secrets: tuple[str, ...] = (),
@@ -64,10 +144,22 @@ class ProcessingWorker:
         self.worker_id = worker_id or default_worker_id()
         self._session_factory = session_factory
         self._handlers: dict[str, JobHandler] = dict(
-            handlers if handlers is not None else build_default_handlers()
+            handlers
+            if handlers is not None
+            else ({} if context_handlers is not None else build_default_handlers())
+        )
+        self._context_handlers: dict[str, ContextJobHandler] = dict(
+            context_handlers or {}
         )
         self._poll_interval_seconds = poll_interval_seconds
         self._lease_timeout_seconds = lease_timeout_seconds
+        max_safe_heartbeat = max(0.05, lease_timeout_seconds / 3.0)
+        requested_heartbeat = (
+            min(30.0, max_safe_heartbeat)
+            if heartbeat_interval_seconds is None
+            else heartbeat_interval_seconds
+        )
+        self._heartbeat_interval_seconds = min(requested_heartbeat, max_safe_heartbeat)
         self._retry_base_delay_seconds = retry_base_delay_seconds
         self._retry_max_delay_seconds = retry_max_delay_seconds
         self._secrets = secrets
@@ -147,23 +239,102 @@ class ProcessingWorker:
             },
         )
 
+        context_handler = self._context_handlers.get(stage)
         handler = self._handlers.get(stage)
-        if handler is None:
+        if context_handler is None and handler is None:
             return self._record_failure(
                 job_id=job_id,
                 recording_id=recording_id,
                 stage=stage,
+                attempt=attempt,
                 error_message=f"No handler registered for stage '{stage}'.",
                 retryable=False,
                 recovered_retried=recovered_retried,
                 recovered_failed=recovered_failed,
             )
 
+        lease_lost_event = threading.Event()
+
+        def _renew_fn() -> bool:
+            s = self._session_factory()
+            try:
+                return renew_job_lease(
+                    s,
+                    job_id=job_id,
+                    worker_id=self.worker_id,
+                    expected_attempt=attempt,
+                )
+            finally:
+                s.close()
+
+        def _payload_patch_fn(
+            patch: dict[str, Any],
+            remove_keys: tuple[str, ...],
+            model_name: str | None,
+        ) -> bool:
+            s = self._session_factory()
+            try:
+                return update_job_payload(
+                    s,
+                    job_id=job_id,
+                    worker_id=self.worker_id,
+                    payload_patch=patch,
+                    remove_keys=remove_keys,
+                    model_name=model_name,
+                    expected_attempt=attempt,
+                )
+            finally:
+                s.close()
+
+        job_context = JobContext(
+            worker_id=self.worker_id,
+            job_id=job_id,
+            recording_id=recording_id,
+            attempt=attempt,
+            stop_event=self._stop_event,
+            lease_lost_event=lease_lost_event,
+            _renew_fn=_renew_fn,
+            _payload_patch_fn=_payload_patch_fn,
+        )
+
+        heartbeat = LeaseHeartbeat(
+            session_factory=self._session_factory,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            expected_attempt=attempt,
+            interval_seconds=self._heartbeat_interval_seconds,
+            lease_lost_event=lease_lost_event,
+        )
+        heartbeat.start()
+
         started = time.perf_counter()
         exec_session = self._session_factory()
         try:
-            result = handler(exec_session, job)
-            exec_session.commit()
+            if context_handler is not None:
+                result = context_handler(exec_session, job, job_context)
+            else:
+                assert handler is not None
+                result = handler(exec_session, job)
+            if not result.already_finalized:
+                exec_session.commit()
+        except LeaseLostError, TranscriptLeaseLostError:
+            exec_session.rollback()
+            logger.warning(
+                "Aborted job execution because worker lease was lost",
+                extra={
+                    "worker_id": self.worker_id,
+                    "job_id": str(job_id),
+                    "recording_id": str(recording_id),
+                    "stage": stage,
+                    "attempt": attempt,
+                },
+            )
+            return WorkerStepResult(
+                recovered_retried=recovered_retried,
+                recovered_failed=recovered_failed,
+                job_id=str(job_id),
+                outcome="lease_lost",
+            )
         except JobHandlerError as exc:
             exec_session.rollback()
             logger.warning(
@@ -174,6 +345,7 @@ class ProcessingWorker:
                     "recording_id": str(recording_id),
                     "stage": stage,
                     "retryable": exc.retryable,
+                    "retry_after_seconds": exc.retry_after_seconds,
                     "attempt": attempt,
                 },
             )
@@ -181,8 +353,10 @@ class ProcessingWorker:
                 job_id=job_id,
                 recording_id=recording_id,
                 stage=stage,
+                attempt=attempt,
                 error_message=str(exc),
                 retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
                 recovered_retried=recovered_retried,
                 recovered_failed=recovered_failed,
             )
@@ -203,21 +377,44 @@ class ProcessingWorker:
                 job_id=job_id,
                 recording_id=recording_id,
                 stage=stage,
+                attempt=attempt,
                 error_message=f"{type(exc).__name__}: {exc}",
                 retryable=True,
                 recovered_retried=recovered_retried,
                 recovered_failed=recovered_failed,
             )
         finally:
+            heartbeat.stop()
             exec_session.close()
 
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        if result.already_finalized:
+            logger.info(
+                "Completed processing job atomically inside handler transaction",
+                extra={
+                    "worker_id": self.worker_id,
+                    "job_id": str(job_id),
+                    "recording_id": str(recording_id),
+                    "stage": stage,
+                    "attempt": attempt,
+                    "duration_ms": duration_ms,
+                    "recording_marked_completed": result.mark_recording_completed,
+                },
+            )
+            return WorkerStepResult(
+                recovered_retried=recovered_retried,
+                recovered_failed=recovered_failed,
+                job_id=str(job_id),
+                outcome="completed",
+            )
+
         finish_session = self._session_factory()
         try:
             updated = complete_job(
                 finish_session,
                 job_id=job_id,
                 worker_id=self.worker_id,
+                expected_attempt=attempt,
                 mark_recording_completed=result.mark_recording_completed,
             )
         except Exception:
@@ -267,10 +464,12 @@ class ProcessingWorker:
         job_id: Any,
         recording_id: Any,
         stage: str,
+        attempt: int,
         error_message: str,
         retryable: bool,
         recovered_retried: int,
         recovered_failed: int,
+        retry_after_seconds: int | None = None,
     ) -> WorkerStepResult:
         session = self._session_factory()
         try:
@@ -280,6 +479,8 @@ class ProcessingWorker:
                 worker_id=self.worker_id,
                 error_message=error_message,
                 retryable=retryable,
+                retry_after_seconds=retry_after_seconds,
+                expected_attempt=attempt,
                 retry_base_delay_seconds=self._retry_base_delay_seconds,
                 retry_max_delay_seconds=self._retry_max_delay_seconds,
                 secrets=self._secrets,
@@ -358,7 +559,10 @@ class ProcessingWorker:
                 "worker_id": self.worker_id,
                 "poll_interval_seconds": self._poll_interval_seconds,
                 "lease_timeout_seconds": self._lease_timeout_seconds,
-                "registered_stages": sorted(self._handlers.keys()),
+                "heartbeat_interval_seconds": self._heartbeat_interval_seconds,
+                "registered_stages": sorted(
+                    {*self._handlers.keys(), *self._context_handlers.keys()}
+                ),
             },
         )
         try:

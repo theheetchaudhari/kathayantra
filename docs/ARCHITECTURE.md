@@ -1,6 +1,6 @@
 # Architecture — Kathayantra
 
-**Status:** Approved; Phase 2 Database, RLS & Storage schema applied to Supabase Cloud (`xajiqyxkaidnoyzywqyl`). Phase 3 Backend Foundation and Phase 4 Recording Management & PostgreSQL Processing Queue implemented and verified (Sarvam AI pipeline integration pending in Phase 5+).
+**Status:** Approved; Phase 2 Database, RLS & Storage schema applied to Supabase Cloud (`xajiqyxkaidnoyzywqyl`). Phase 3 Backend Foundation, Phase 4 Recording Management & PostgreSQL Processing Queue, and Phase 5 Sarvam Saaras V4 Transcription Pipeline are complete and live E2E verified (real Storage upload, `saaras:v4` Batch API, `40` persisted transcript segments, and cleanup; `sarvam-105b` knowledge pipeline remains pending Phase 6).
 
 ## 1. Architectural Style
 
@@ -68,12 +68,14 @@ Abandoned uploads (recordings left in `'uploading'` past a cleanup TTL) do not t
 - `app/services/supabase_client.py`: Cached backend-only Supabase client backed by `Settings` with explicit timeouts and `check_supabase_health()`.
 - `app/schemas/`: Pydantic models for error envelopes (`common.py`) and health/readiness (`health.py`).
 - `app/api/`: `/api/v1` router (`router.py`), shared dependencies (`dependencies.py`), Supabase JWT auth (`auth.py`), `routes/health.py` (`GET /api/v1/health`, `GET /api/v1/ready`), and `routes/recordings.py` (`POST/GET/DELETE /api/v1/recordings`, `POST /api/v1/recordings/{recording_id}/complete-upload`).
-- `app/db/models.py`: SQLAlchemy 2.x ORM mappings for `public.recordings`, `public.processing_jobs`, and `public.api_usage_logs` (aligned to `supabase/migrations/`; never calls `create_all()`).
+- `app/db/models.py`: SQLAlchemy 2.x ORM mappings for `public.recordings`, `public.processing_jobs`, `public.transcript_segments`, and `public.api_usage_logs` (aligned to `supabase/migrations/`; never calls `create_all()`).
 - `app/core/lifecycle.py`: State transition matrices (`recordings`, `processing_jobs`), MIME/extension allowlists, filename sanitization, server-controlled `{user_id}/{recording_id}/{filename}` path validation, and error message sanitization.
-- `app/services/storage.py`: `SupabaseStorageService` wrapper for private bucket signed upload URLs (no upsert), object metadata normalization, and removal.
-- `app/services/job_queue.py`: PostgreSQL-backed queue service using `FOR UPDATE SKIP LOCKED`, `INSERT ... ON CONFLICT DO NOTHING` idempotency, exponential backoff, lease fencing, and expired lease recovery.
+- `app/services/storage.py`: `SupabaseStorageService` wrapper for private bucket signed upload URLs (no upsert), object metadata normalization, removal, and bounded streaming downloads (`download_object_to_file`) without exposing signed URLs.
+- `app/services/job_queue.py`: PostgreSQL-backed queue service using `FOR UPDATE SKIP LOCKED`, `INSERT ... ON CONFLICT DO NOTHING` idempotency, exponential backoff with `Retry-After` support, lease renewal (`renew_job_lease`), payload patching (`update_job_payload`), `(status, locked_by, attempts)` fencing, and expired lease recovery.
+- `app/services/sarvam_transcription.py`: Official `sarvamai` SDK wrapper for Saaras V4 (`saaras:v4`) Batch API (`create_job` → streaming `upload` with real MIME type → `start` → cancellable/lease-checked `poll` → bounded JSON download → deterministic timestamp/Unicode/diarization parsing and error classification).
+- `app/services/transcription.py`: Atomic, lease-fenced `persist_transcription_result` (replaces `transcript_segments`, updates `recordings.detected_language`/`duration_seconds`/`status`, stores metadata in `processing_jobs.payload`/`model_name`, logs `api_usage_logs`, and marks job completed in one DB transaction) plus best-effort error usage logging.
 - `app/services/recordings.py`: Recording CRUD, compensating cleanup on signed-URL failure, best-effort Storage cleanup on delete, and lock-free 3-phase `complete-upload` handshake.
-- `app/worker/`: Dedicated background worker (`python -m app.worker`, optional `--once`) with `handlers.py` (Phase 4 placeholder handler only — no Sarvam), `runner.py` (recovery, per-job isolation, graceful shutdown), and `__main__.py`.
+- `app/worker/`: Dedicated background worker (`python -m app.worker`, optional `--once`) with `handlers.py` (`JobContext`, `LeaseLostError`, `JobHandlerError`), `transcription_handler.py` (Phase 5 Sarvam Batch handler with temp-dir cleanup and `sarvam_job_id` resume/recovery), `runner.py` (`LeaseHeartbeat` daemon thread, per-job isolation, graceful shutdown), and `__main__.py`.
 
 ## 6. Unresolved Decisions
 

@@ -1,7 +1,7 @@
 # Project Status — Kathayantra
 
 **Last Updated:** 2026-12-27
-**Current Phase:** Phase 4 — Recording Management & Processing Queue (Complete & Verified; ready for Phase 5 approval)
+**Current Phase:** Phase 5 — Sarvam Saaras V4 Transcription Integration (Completed & Live E2E Verified; ready for Phase 6 approval)
 
 ## Status Summary
 
@@ -10,9 +10,9 @@
 | Repository structure | Completed | Root `AGENTS.md` (authoritative; duplicate `.agents/AGENTS.md` removed), `docs/`, `frontend/`, `backend/`, `supabase/`, `.env.example`, `.gitignore`, `README.md`. Empty `.agents/` directory remains. |
 | Documentation & Architecture Review | Completed | All review findings resolved in `docs/`. `supabase/migrations/` established as sole migration source (no Alembic). |
 | Frontend (`frontend/`) | Foundation Verified | React 19 + Vite 8 + ESLint 10 with core deps installed; `src/lib/supabase.js` initialized & live-verified (Auth health HTTP 200, `getSession()` OK). `npm run lint` and `npm run build` pass. **Missing:** Tailwind CSS v4 (deferred to Phase 2). |
-| Backend (`backend/`) | Phase 4 Complete & Verified | Phase 3 foundation plus Phase 4 ORM models (`recordings`, `processing_jobs`, `api_usage_logs`), Supabase JWT auth (`app/api/auth.py`), lifecycle/sanitization guards (`app/core/lifecycle.py`), private Storage wrapper (`app/services/storage.py`), recording CRUD & 3-phase `complete-upload` handshake (`app/services/recordings.py`, `app/api/routes/recordings.py`), PostgreSQL `FOR UPDATE SKIP LOCKED` queue (`app/services/job_queue.py`), and background worker (`python -m app.worker`, placeholder `transcription` handler only). `pytest`: `57 passed, 1 skipped` (default suite); opt-in live PostgreSQL queue concurrency test: `1 passed`; `python -m app.worker --once`: exit `0` (`idle`, clean pool disposal); `ruff check` & `ruff format --check` clean. |
+| Backend (`backend/`) | Phase 5 Complete & E2E Verified | Phase 4 foundation plus `TranscriptSegment` ORM model, streaming private Storage download (`download_object_to_file`), Sarvam Saaras V4 Batch client/parser (`app/services/sarvam_transcription.py`), atomic lease-fenced transcript persistence (`app/services/transcription.py`), `TranscriptionJobHandler` with `sarvam_job_id` recovery and temp-file cleanup, `LeaseHeartbeat` daemon thread, `(status, locked_by, attempts)` fencing, and `Retry-After` backoff. Re-run `pytest`: `79 passed, 2 skipped, 1 warning in 1.68s`; live PostgreSQL integration tests (Phase 5 history): `2 passed in 6.58s`; real Sarvam `saaras:v4` Batch E2E verified (Storage upload, `40` persisted segments, cleanup); `python -m app.worker --once`: exit `0` (`idle`); `ruff check` & `ruff format --check` clean. |
 | Supabase (`supabase/`) | Phase 2 Complete & Verified | CLI `3.8.0` linked to `kathayantra` (`xajiqyxkaidnoyzywqyl`, Postgres `17.12`, `ap-south-1`). `supabase/config.toml` created and valid. All 4 ordered migrations applied in `supabase/migrations/`: 9 tables, composite FKs, CHECKs, `updated_at` triggers, indexes, RLS + least-privilege grants, private `recordings` bucket (50 MiB, MP3/WAV/M4A MIME allowlist) & scoped `storage.objects` policies. Zero advisor warnings/errors, transactional RLS/storage/integrity suite passed (0 test rows remaining), live `service_role` & `anon` Data API checks passed. `SUPABASE_DB_URL` is configured in `backend/.env` using the Session pooler URI and live-verified via SQLAlchemy + `psycopg`. |
-| Sarvam AI integration | Docs Verified / Import Verified / Live Test Pending | Official model IDs (`saaras:v4`, `sarvam-105b`) and API contracts verified. `sarvamai 0.1.52` installed and imports cleanly on Python `3.14.3` (`SarvamAI` verified). `SARVAM_API_KEY` in `backend/.env` is empty; live API test pending. |
+| Sarvam AI integration | `saaras:v4` Live E2E Verified / `sarvam-105b` Docs Verified | Official model IDs (`saaras:v4`, `sarvam-105b`) and API contracts verified. `sarvamai 0.1.52` verified on Python `3.14.3` (Windows 11). Real `saaras:v4` Batch E2E succeeded (private Storage upload, `40` persisted transcript segments, cleanup); detected `hi-IN` at `0.996` confidence with an Odia-script segment observed (Marathi/Gujarati accuracy not claimed). `sarvam-105b` live verification remains pending Phase 6. |
 | Design system | Pending | Awaiting logo, color palette, typography, and visual references from user before Phase 2. |
 
 ## Completed in Phase 0
@@ -86,10 +86,31 @@
    - `RUN_DB_INTEGRATION_TESTS=1 pytest -v tests/test_integration_postgres.py` (against Supabase PostgreSQL Session pooler): `1 passed in 4.95s` (verified idempotency, concurrent 2-worker `FOR UPDATE SKIP LOCKED` claims, lease fencing, expired lease recovery, retry backoff gating, terminal failure, and zero residual test rows).
    - `python -m app.worker --once`: exited `0` with structured JSON logs (`outcome: "idle"`, clean engine pool disposal).
 
+## Completed in Phase 5
+
+1. Tightened `sarvamai>=0.1.52,<0.2.0` in `backend/pyproject.toml` and verified installed `sarvamai 0.1.52` SDK signatures/types (including identifying that `SpeechToTextJob.upload_files` hardcodes `Content-Type: audio/wav`).
+2. Extended `app/core/config.py` with validated Sarvam Batch settings (`SARVAM_TRANSCRIPTION_MODEL`, `SARVAM_TRANSCRIPTION_MODE`, `SARVAM_LANGUAGE_CODE`, `SARVAM_TIMESTAMP_GRANULARITY`, `SARVAM_DIARIZATION_ENABLED`, `SARVAM_NUM_SPEAKERS`, poll/HTTP/upload/download timeouts, `WORKER_HEARTBEAT_INTERVAL_SECONDS`), rejecting deprecated `saaras:v3` and invalid `translate`+`word` combinations while keeping startup/health working without `SARVAM_API_KEY`.
+3. Extended `app/core/logging.py` to redact `api-subscription-key`, `x-api-key`, and `sk_...` API key patterns.
+4. Added `TranscriptSegment` ORM model in `app/db/models.py` mapped strictly to existing `public.transcript_segments` (no new migration required).
+5. Added bounded streaming download `SupabaseStorageService.download_object_to_file()` in `app/services/storage.py` using short-lived signed download URLs (never logged), size enforcement, empty-object rejection, and error-path file cleanup.
+6. Implemented `app/services/sarvam_transcription.py` with Saaras V4 Batch workflow (`create_job`, streaming MIME-accurate upload, `start`, cancellable/lease-checked polling, bounded UTF-8 JSON download), Hindi/Marathi/English/code-mixed Unicode preservation, `segment`/`word`/`diarized_transcript` parsing, strict timestamp validation, empty-transcript handling, malformed-response rejection, `Retry-After` parsing, and retryable vs permanent error classification.
+7. Implemented `app/services/transcription.py` with single-transaction, lease-fenced `persist_transcription_result()` (atomic `DELETE`+`INSERT` segment replacement, `recordings` metadata/completion update, `processing_jobs.payload`/`model_name` update, `api_usage_logs` success entry, job completion) and best-effort error usage logging.
+8. Added `renew_job_lease()`, `update_job_payload()`, `expected_attempt` fencing, and `retry_after_seconds` handling in `app/services/job_queue.py`; added `LeaseHeartbeat`, `JobContext`, `LeaseLostError`, and `TranscriptionJobHandler` (with `sarvam_job_id` resume/recovery and auto-cleaned temp dirs) wired into `app/worker/__main__.py`.
+9. Added `tests/test_sarvam_transcription.py`, `tests/test_transcription_pipeline.py`, and extended `tests/test_integration_postgres.py`.
+10. Verified results (2026-12-27):
+    - `ruff check app tests`: `All checks passed!`.
+    - `ruff format --check app tests`: `47 files already formatted`.
+    - `pytest -v --tb=short` (final closure re-run): `79 passed, 2 skipped, 1 warning in 1.68s` (the `2 skipped` are opt-in `RUN_DB_INTEGRATION_TESTS=1` live PostgreSQL tests).
+    - Real PostgreSQL verification history (`RUN_DB_INTEGRATION_TESTS=1 pytest -v --tb=short tests/test_integration_postgres.py` against Supabase PostgreSQL `17.12` Session pooler): Phase 4 `1 passed in 4.95s`; Phase 5 `2 passed in 6.58s` (zero residual test rows).
+    - `python -m app.worker --once`: exited `0` cleanly (`outcome: "idle"`, real `TranscriptionJobHandler` wired without requiring `SARVAM_API_KEY` at startup).
+    - **Real Sarvam Saaras V4 (`saaras:v4`) Batch E2E verification:** Succeeded end-to-end — successful private Supabase Storage upload, real Batch transcription, `40` persisted rows in `public.transcript_segments`, and successful cleanup.
+    - **Language-detection observation:** Detected `hi-IN` at `0.996` confidence, with an Odia-script segment present in the output. Marathi and Gujarati transcription accuracy are **not** claimed or verified.
+
 ## Blockers / Pending Decisions
 
-- **User approval** to begin Phase 5 (Transcription Pipeline with Sarvam `saaras:v4`).
+- **User approval** to begin Phase 6 (Knowledge Extraction & Validation with Sarvam `sarvam-105b`).
+- **Sarvam `sarvam-105b` live verification** pending Phase 6 implementation (Saaras V4 `saaras:v4` Batch E2E is verified).
 - **Recommended hardening:** Add explicit `?sslmode=require` to `SUPABASE_DB_URL` in `backend/.env` (TLS is currently negotiated by default and verified active) and percent-encode special characters (e.g., `/`, `@`) directly in the `.env` URI.
-- **Sarvam `SARVAM_API_KEY`** in `backend/.env` for live API smoke tests (Phase 5/6).
+- **Language/script review follow-up:** Real E2E detected `hi-IN` (`0.996` confidence) with an Odia-script segment; evaluate whether explicit `SARVAM_LANGUAGE_CODE` hints or script handling are needed before claiming regional-language accuracy (Marathi/Gujarati remain unverified).
 - **User-provided brand/design inputs** for `docs/DESIGN_SYSTEM.md` (before Phase 7 UI work).
 - **Exact search indexing strategy** (`tsvector` + GIN vs. `pgvector`) remains open.

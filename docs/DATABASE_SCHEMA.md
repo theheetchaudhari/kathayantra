@@ -60,6 +60,13 @@
 - **Constraints:**
   - `UNIQUE (recording_id, segment_index)` — prevents duplicate segments on retry
   - `UNIQUE (recording_id, id)` — composite FK target ensuring same-recording evidence integrity
+- **Transcript-Level Metadata Mapping (Phase 5, no migration required):**
+  - `public.recordings.detected_language` stores the BCP-47 detected language code.
+  - `public.recordings.duration_seconds` stores the rounded integer duration when within `1..1800`.
+  - `public.processing_jobs.model_name` stores the model identifier (e.g., `saaras:v4`).
+  - `public.processing_jobs.payload` (JSONB) stores `sarvam_job_id`, `sarvam_job_state`, `sarvam_request_id`, `sarvam_uploaded_filename`, and `transcription_metadata` (`provider`, `model`, `mode`, `timestamp_granularity`, `diarization_enabled`, `language_probability`, `segment_count`, `word_count`, `audio_duration_seconds`, `processing_latency_seconds`, `empty_transcript`).
+  - `public.api_usage_logs` records `provider='sarvam'`, `model`, `operation='batch_transcription'`, `audio_seconds`, and `status` (`'success'` or `'error'`).
+  - *Gap noted:* `recordings` does not currently have dedicated first-class columns for `language_confidence` or `sarvam_job_id`. If future UI sorting/filtering requires them outside `processing_jobs.payload`, add a small additive Supabase migration then.
 
 ### `topics`
 - `id` (`UUID`, PK, default `gen_random_uuid()`)
@@ -184,4 +191,4 @@ All migrations live in `supabase/migrations/` and are applied to Supabase Cloud 
 ## 6. Unresolved Decisions
 
 - Exact indexes for transcript search (PostgreSQL generated `tsvector` + GIN full-text index vs. `pgvector` embeddings).
-- `SUPABASE_DB_URL` configuration in `backend/.env` for direct SQLAlchemy/worker connections (not required for Supabase CLI migration management).
+- Note: `SUPABASE_DB_URL` is configured in `backend/.env` (Session pooler) and live-verified via SQLAlchemy + `psycopg` since Phase 3.

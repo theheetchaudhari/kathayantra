@@ -17,6 +17,39 @@ _BACKEND_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 
 EnvironmentType = Literal["development", "staging", "production", "test"]
 LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+SarvamTranscriptionMode = Literal[
+    "transcribe", "translate", "verbatim", "translit", "codemix"
+]
+SarvamTimestampGranularity = Literal["segment", "word"]
+
+SARVAM_SUPPORTED_LANGUAGE_CODES: frozenset[str] = frozenset(
+    {
+        "unknown",
+        "hi-IN",
+        "bn-IN",
+        "kn-IN",
+        "ml-IN",
+        "mr-IN",
+        "od-IN",
+        "pa-IN",
+        "ta-IN",
+        "te-IN",
+        "en-IN",
+        "gu-IN",
+        "as-IN",
+        "ur-IN",
+        "ne-IN",
+        "kok-IN",
+        "ks-IN",
+        "sd-IN",
+        "sa-IN",
+        "sat-IN",
+        "mni-IN",
+        "brx-IN",
+        "mai-IN",
+        "doi-IN",
+    }
+)
 
 
 class ConfigurationError(ValueError):
@@ -118,10 +151,29 @@ class Settings(BaseSettings):
     )
     max_upload_size_mb: int = Field(default=50, ge=1, le=500)
 
+    # Sarvam Saaras V4 Batch transcription defaults
+    sarvam_transcription_model: str = Field(
+        default="saaras:v4", min_length=1, max_length=64
+    )
+    sarvam_transcription_mode: SarvamTranscriptionMode = "transcribe"
+    sarvam_language_code: str | None = None
+    sarvam_timestamp_granularity: SarvamTimestampGranularity = "segment"
+    sarvam_diarization_enabled: bool = False
+    sarvam_num_speakers: int | None = Field(default=None, ge=1, le=20)
+    sarvam_poll_interval_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+    sarvam_poll_timeout_seconds: float = Field(default=900.0, ge=5.0, le=7200.0)
+    sarvam_http_timeout_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
+    sarvam_upload_timeout_seconds: float = Field(default=300.0, ge=10.0, le=1800.0)
+    sarvam_download_timeout_seconds: float = Field(default=120.0, ge=10.0, le=600.0)
+    sarvam_storage_download_timeout_seconds: float = Field(
+        default=120.0, ge=10.0, le=600.0
+    )
+
     # Background worker and PostgreSQL processing queue defaults
     worker_id: str | None = None
     worker_poll_interval_seconds: float = Field(default=2.0, ge=0.05, le=60.0)
     worker_lease_timeout_seconds: int = Field(default=600, ge=10, le=7200)
+    worker_heartbeat_interval_seconds: float = Field(default=30.0, ge=0.1, le=300.0)
     worker_max_attempts: int = Field(default=3, ge=1, le=10)
     worker_retry_base_delay_seconds: int = Field(default=30, ge=1, le=3600)
     worker_retry_max_delay_seconds: int = Field(default=900, ge=1, le=86400)
@@ -175,6 +227,60 @@ class Settings(BaseSettings):
             return cleaned if cleaned else None
         return value
 
+    @field_validator("sarvam_transcription_model", mode="before")
+    @classmethod
+    def _validate_sarvam_model(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("SARVAM_TRANSCRIPTION_MODEL must not be empty.")
+            if cleaned.lower() == "saaras:v3":
+                raise ValueError(
+                    "Deprecated model 'saaras:v3' is not supported; use 'saaras:v4'."
+                )
+            return cleaned
+        return value
+
+    @field_validator("sarvam_transcription_mode", mode="before")
+    @classmethod
+    def _normalize_sarvam_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("sarvam_timestamp_granularity", mode="before")
+    @classmethod
+    def _normalize_sarvam_granularity(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("sarvam_language_code", mode="before")
+    @classmethod
+    def _validate_sarvam_language_code(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError("SARVAM_LANGUAGE_CODE must be a string.")
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"auto", "unknown"}:
+            return None
+        if cleaned not in SARVAM_SUPPORTED_LANGUAGE_CODES:
+            raise ValueError(
+                f"Unsupported SARVAM_LANGUAGE_CODE '{cleaned}'. "
+                "Leave blank for automatic detection or provide a supported BCP-47 code."
+            )
+        return cleaned
+
+    @field_validator("sarvam_num_speakers", mode="before")
+    @classmethod
+    def _empty_num_speakers_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("supabase_db_url", mode="before")
     @classmethod
     def _validate_db_url(cls, value: object) -> object:
@@ -209,6 +315,14 @@ class Settings(BaseSettings):
         if self.worker_retry_max_delay_seconds < self.worker_retry_base_delay_seconds:
             raise ValueError(
                 "WORKER_RETRY_MAX_DELAY_SECONDS must be >= WORKER_RETRY_BASE_DELAY_SECONDS."
+            )
+        if (
+            self.sarvam_transcription_mode == "translate"
+            and self.sarvam_timestamp_granularity == "word"
+        ):
+            raise ValueError(
+                "SARVAM_TIMESTAMP_GRANULARITY='word' is not supported with "
+                "SARVAM_TRANSCRIPTION_MODE='translate'."
             )
         return self
 
@@ -267,6 +381,18 @@ class Settings(BaseSettings):
                 "formatted as postgresql+psycopg://..."
             )
         return url
+
+    def require_sarvam_api_key(self) -> str:
+        """Return the configured Sarvam API key or raise ConfigurationError."""
+        if (
+            self.sarvam_api_key is None
+            or not self.sarvam_api_key.get_secret_value().strip()
+        ):
+            raise ConfigurationError(
+                "Missing required AI service environment variable: SARVAM_API_KEY. "
+                "Set it in backend/.env before running transcription jobs."
+            )
+        return self.sarvam_api_key.get_secret_value().strip()
 
     def validate_startup(self, *, strict: bool | None = None) -> list[str]:
         """Validate startup configuration.
@@ -337,10 +463,18 @@ class Settings(BaseSettings):
             "supabase_secret_key_configured": self.supabase_secret_key is not None,
             "supabase_db_url_configured": self.supabase_db_url is not None,
             "sarvam_api_key_configured": self.sarvam_api_key is not None,
+            "sarvam_transcription_model": self.sarvam_transcription_model,
+            "sarvam_transcription_mode": self.sarvam_transcription_mode,
+            "sarvam_language_code": self.sarvam_language_code,
+            "sarvam_timestamp_granularity": self.sarvam_timestamp_granularity,
+            "sarvam_diarization_enabled": self.sarvam_diarization_enabled,
+            "sarvam_poll_interval_seconds": self.sarvam_poll_interval_seconds,
+            "sarvam_poll_timeout_seconds": self.sarvam_poll_timeout_seconds,
             "storage_bucket_recordings": self.storage_bucket_recordings,
             "max_upload_size_mb": self.max_upload_size_mb,
             "worker_poll_interval_seconds": self.worker_poll_interval_seconds,
             "worker_lease_timeout_seconds": self.worker_lease_timeout_seconds,
+            "worker_heartbeat_interval_seconds": self.worker_heartbeat_interval_seconds,
             "worker_max_attempts": self.worker_max_attempts,
         }
 

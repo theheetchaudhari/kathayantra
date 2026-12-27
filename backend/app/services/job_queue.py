@@ -253,25 +253,99 @@ def recover_expired_leases(
     )
 
 
+def _lock_owned_running_job(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str,
+    expected_attempt: int | None = None,
+) -> ProcessingJob | None:
+    conditions = [
+        ProcessingJob.id == job_id,
+        ProcessingJob.status == "running",
+        ProcessingJob.locked_by == worker_id,
+    ]
+    if expected_attempt is not None:
+        conditions.append(ProcessingJob.attempts == expected_attempt)
+    return session.execute(
+        select(ProcessingJob).where(*conditions).with_for_update()
+    ).scalar_one_or_none()
+
+
+def renew_job_lease(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str,
+    expected_attempt: int | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Renew locked_at for a running job if still owned by worker_id (and attempt)."""
+    timestamp = now or utc_now()
+    job = _lock_owned_running_job(
+        session,
+        job_id=job_id,
+        worker_id=worker_id,
+        expected_attempt=expected_attempt,
+    )
+    if job is None:
+        session.rollback()
+        return False
+
+    job.locked_at = timestamp
+    session.commit()
+    return True
+
+
+def update_job_payload(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str,
+    payload_patch: dict[str, Any],
+    remove_keys: tuple[str, ...] = (),
+    model_name: str | None = None,
+    expected_attempt: int | None = None,
+) -> bool:
+    """Atomically merge metadata into processing_jobs.payload while holding the lease."""
+    job = _lock_owned_running_job(
+        session,
+        job_id=job_id,
+        worker_id=worker_id,
+        expected_attempt=expected_attempt,
+    )
+    if job is None:
+        session.rollback()
+        return False
+
+    merged = dict(job.payload or {})
+    for key in remove_keys:
+        merged.pop(key, None)
+    merged.update(payload_patch)
+    job.payload = merged
+    if model_name is not None:
+        job.model_name = model_name
+    session.commit()
+    return True
+
+
 def complete_job(
     session: Session,
     *,
     job_id: uuid.UUID,
     worker_id: str,
     mark_recording_completed: bool = False,
+    expected_attempt: int | None = None,
     now: datetime | None = None,
 ) -> ProcessingJob | None:
     """Mark a running job completed if still owned by worker_id (lease fencing)."""
     timestamp = now or utc_now()
-    job = session.execute(
-        select(ProcessingJob)
-        .where(
-            ProcessingJob.id == job_id,
-            ProcessingJob.status == "running",
-            ProcessingJob.locked_by == worker_id,
-        )
-        .with_for_update()
-    ).scalar_one_or_none()
+    job = _lock_owned_running_job(
+        session,
+        job_id=job_id,
+        worker_id=worker_id,
+        expected_attempt=expected_attempt,
+    )
     if job is None:
         session.rollback()
         return None
@@ -305,6 +379,8 @@ def fail_job(
     worker_id: str,
     error_message: str,
     retryable: bool = True,
+    retry_after_seconds: int | None = None,
+    expected_attempt: int | None = None,
     retry_base_delay_seconds: int = 30,
     retry_max_delay_seconds: int = 900,
     secrets: tuple[str, ...] = (),
@@ -312,15 +388,12 @@ def fail_job(
 ) -> ProcessingJob | None:
     """Record a job failure with retry scheduling or terminal failure (lease-fenced)."""
     timestamp = now or utc_now()
-    job = session.execute(
-        select(ProcessingJob)
-        .where(
-            ProcessingJob.id == job_id,
-            ProcessingJob.status == "running",
-            ProcessingJob.locked_by == worker_id,
-        )
-        .with_for_update()
-    ).scalar_one_or_none()
+    job = _lock_owned_running_job(
+        session,
+        job_id=job_id,
+        worker_id=worker_id,
+        expected_attempt=expected_attempt,
+    )
     if job is None:
         session.rollback()
         return None
@@ -335,6 +408,10 @@ def fail_job(
             base_delay_seconds=retry_base_delay_seconds,
             max_delay_seconds=retry_max_delay_seconds,
         )
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            delay_seconds = max(
+                delay_seconds, min(retry_after_seconds, retry_max_delay_seconds)
+            )
         job.status = "pending"
         job.locked_at = None
         job.locked_by = None
