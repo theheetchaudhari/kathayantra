@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 from supabase import Client
 
@@ -17,11 +17,17 @@ from app.api.dependencies import (
 )
 from app.core.config import Settings
 from app.schemas.recordings import (
+    AudioUrlResponse,
     CompleteUploadResponse,
     CreateRecordingRequest,
     CreateRecordingResponse,
+    KnowledgeResponse,
     RecordingListResponse,
     RecordingResponse,
+    RecordingStatusResponse,
+    RetryRecordingRequest,
+    RetryRecordingResponse,
+    TranscriptListResponse,
 )
 from app.services import recordings as recording_service
 from app.services.storage import SupabaseStorageService
@@ -134,4 +140,99 @@ def complete_upload_endpoint(
         user_id=current_user.id,
         storage_service=storage_service,
         settings=settings,
+    )
+
+
+@router.get(
+    "/{recording_id}/audio-url",
+    response_model=AudioUrlResponse,
+    summary="Issue a short-lived signed download URL for private audio playback",
+)
+def get_audio_url_endpoint(
+    recording_id: uuid.UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    session: Annotated[Session, Depends(provide_db_session)],
+    storage_service: Annotated[SupabaseStorageService, Depends(_build_storage_service)],
+    settings: Annotated[Settings, Depends(provide_settings)],
+) -> AudioUrlResponse:
+    return recording_service.get_recording_audio_url(
+        session,
+        recording_id=recording_id,
+        user_id=current_user.id,
+        storage_service=storage_service,
+        settings=settings,
+    )
+
+
+@router.get(
+    "/{recording_id}/status",
+    response_model=RecordingStatusResponse,
+    summary="Retrieve recording processing status and per-stage job progress",
+)
+def get_recording_status_endpoint(
+    recording_id: uuid.UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    session: Annotated[Session, Depends(provide_db_session)],
+) -> RecordingStatusResponse:
+    return recording_service.get_recording_status(
+        session,
+        recording_id=recording_id,
+        user_id=current_user.id,
+    )
+
+
+@router.post(
+    "/{recording_id}/retry",
+    response_model=RetryRecordingResponse,
+    summary="Safely retry a failed processing stage without resetting completed stages",
+)
+def retry_recording_endpoint(
+    recording_id: uuid.UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    session: Annotated[Session, Depends(provide_db_session)],
+    payload: Annotated[RetryRecordingRequest | None, Body()] = None,
+) -> RetryRecordingResponse:
+    return recording_service.retry_recording(
+        session,
+        recording_id=recording_id,
+        user_id=current_user.id,
+        requested_stage=payload.stage if payload is not None else None,
+    )
+
+
+@router.get(
+    "/{recording_id}/transcript",
+    response_model=TranscriptListResponse,
+    summary="Retrieve paginated authoritative transcript segments for a recording",
+)
+def get_recording_transcript_endpoint(
+    recording_id: uuid.UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    session: Annotated[Session, Depends(provide_db_session)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> TranscriptListResponse:
+    return recording_service.get_recording_transcript(
+        session,
+        recording_id=recording_id,
+        user_id=current_user.id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/{recording_id}/knowledge",
+    response_model=KnowledgeResponse,
+    summary="Retrieve recording overview, hierarchical topics, items, and resolved evidence",
+)
+def get_recording_knowledge_endpoint(
+    recording_id: uuid.UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    session: Annotated[Session, Depends(provide_db_session)],
+) -> KnowledgeResponse:
+    return recording_service.get_recording_knowledge(
+        session,
+        recording_id=recording_id,
+        user_id=current_user.id,
     )

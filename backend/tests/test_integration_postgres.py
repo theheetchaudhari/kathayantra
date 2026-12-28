@@ -1005,3 +1005,292 @@ def test_live_postgres_lease_heartbeat_completion_vs_lease_loss(
             ).scalar_one()
             assert remaining == 0
         engine.dispose()
+
+
+def test_live_postgres_phase7_read_apis_retry_and_tenant_isolation() -> None:
+    from app.core.errors import AppError
+    from app.services.recordings import (
+        get_recording_knowledge,
+        get_recording_status,
+        get_recording_transcript,
+        retry_recording,
+    )
+
+    settings = get_settings()
+    engine = build_engine(settings.require_database_url(), pool_size=4, max_overflow=2)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    rec_completed_id = uuid.uuid4()
+    rec_failed_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    try:
+        with session_factory() as s:
+            for uid, label in ((user_a, "p7a"), (user_b, "p7b")):
+                s.execute(
+                    text(
+                        "INSERT INTO auth.users (id, email, aud, role, created_at, updated_at) "
+                        "VALUES (:id, :email, 'authenticated', 'authenticated', NOW(), NOW())"
+                    ),
+                    {"id": uid, "email": f"{label}-{uid.hex}@example.invalid"},
+                )
+
+            rec_ok = Recording(
+                id=rec_completed_id,
+                user_id=user_a,
+                title="Phase 7 Completed Recording",
+                overview="Structured Hindi/English architecture session.",
+                storage_path=f"{user_a}/{rec_completed_id}/ok.mp3",
+                original_filename="ok.mp3",
+                mime_type="audio/mpeg",
+                file_size_bytes=2048,
+                detected_language="hi-IN",
+                status="completed",
+            )
+            rec_fail = Recording(
+                id=rec_failed_id,
+                user_id=user_a,
+                title="Phase 7 Failed Extraction Recording",
+                storage_path=f"{user_a}/{rec_failed_id}/fail.mp3",
+                original_filename="fail.mp3",
+                mime_type="audio/mpeg",
+                file_size_bytes=2048,
+                status="failed",
+                error_message="Sarvam rate limit exceeded.",
+            )
+            s.add_all([rec_ok, rec_fail])
+            s.flush()
+
+            seg0 = TranscriptSegment(
+                id=uuid.uuid4(),
+                recording_id=rec_completed_id,
+                segment_index=0,
+                speaker_label="speaker_0",
+                start_ms=0,
+                end_ms=4200,
+                text="नमस्ते टीम, आज हम आर्किटेक्चर तय करेंगे।",
+                language="hi-IN",
+            )
+            seg1 = TranscriptSegment(
+                id=uuid.uuid4(),
+                recording_id=rec_completed_id,
+                segment_index=1,
+                speaker_label="speaker_1",
+                start_ms=4200,
+                end_ms=8900,
+                text="We will keep PostgreSQL as our job queue.",
+                language="en-IN",
+            )
+            s.add_all([seg0, seg1])
+            s.flush()
+
+            root_topic = Topic(
+                id=uuid.uuid4(),
+                recording_id=rec_completed_id,
+                parent_topic_id=None,
+                title="Architecture",
+                summary="High-level system decisions.",
+                order_index=0,
+            )
+            s.add(root_topic)
+            s.flush()
+
+            sub_topic = Topic(
+                id=uuid.uuid4(),
+                recording_id=rec_completed_id,
+                parent_topic_id=root_topic.id,
+                title="Queueing",
+                summary="Background processing queue.",
+                order_index=0,
+            )
+            s.add(sub_topic)
+            s.flush()
+
+            item = KnowledgeItem(
+                id=uuid.uuid4(),
+                recording_id=rec_completed_id,
+                topic_id=sub_topic.id,
+                item_type="decision",
+                content="Use PostgreSQL FOR UPDATE SKIP LOCKED.",
+                confidence=0.95,
+            )
+            s.add(item)
+            s.flush()
+
+            s.add_all(
+                [
+                    EvidenceLink(
+                        recording_id=rec_completed_id,
+                        topic_id=root_topic.id,
+                        knowledge_item_id=None,
+                        transcript_segment_id=seg0.id,
+                    ),
+                    EvidenceLink(
+                        recording_id=rec_completed_id,
+                        topic_id=None,
+                        knowledge_item_id=item.id,
+                        transcript_segment_id=seg1.id,
+                    ),
+                ]
+            )
+
+            # Failed recording: transcription + chunking completed, extraction failed with cached chunk 0
+            s.add_all(
+                [
+                    ProcessingJob(
+                        recording_id=rec_failed_id,
+                        stage="transcription",
+                        status="completed",
+                        attempts=1,
+                        max_attempts=3,
+                        idempotency_key=f"{rec_failed_id}:transcription:1",
+                        payload={"sarvam_job_id": "srv-preserve-me"},
+                        started_at=now - timedelta(minutes=5),
+                        completed_at=now - timedelta(minutes=4),
+                    ),
+                    ProcessingJob(
+                        recording_id=rec_failed_id,
+                        stage="chunking",
+                        status="completed",
+                        attempts=1,
+                        max_attempts=3,
+                        idempotency_key=f"{rec_failed_id}:chunking:1",
+                        payload={"chunks": [{"chunk_index": 0}, {"chunk_index": 1}]},
+                        started_at=now - timedelta(minutes=4),
+                        completed_at=now - timedelta(minutes=3),
+                    ),
+                    ProcessingJob(
+                        recording_id=rec_failed_id,
+                        stage="extraction",
+                        status="failed",
+                        attempts=3,
+                        max_attempts=3,
+                        idempotency_key=f"{rec_failed_id}:extraction:1",
+                        prompt_version=EXTRACTION_PROMPT_VERSION,
+                        model_name="sarvam-105b",
+                        payload={
+                            "chunk_results": {
+                                "0": {"output": {"chunk_overview": "cached chunk 0"}}
+                            }
+                        },
+                        error_message="Sarvam rate limit exceeded.",
+                        started_at=now - timedelta(minutes=3),
+                        completed_at=now - timedelta(minutes=1),
+                    ),
+                ]
+            )
+            s.commit()
+
+        # Verify read endpoints & cross-tenant isolation
+        with session_factory() as s:
+            tx = get_recording_transcript(
+                s, recording_id=rec_completed_id, user_id=user_a, limit=1, offset=0
+            )
+            assert tx.total == 2
+            assert len(tx.items) == 1
+            assert tx.items[0].segment_index == 0
+            assert tx.items[0].text == "नमस्ते टीम, आज हम आर्किटेक्चर तय करेंगे।"
+
+            kn = get_recording_knowledge(
+                s, recording_id=rec_completed_id, user_id=user_a
+            )
+            assert kn.overview == "Structured Hindi/English architecture session."
+            assert len(kn.topics) == 1
+            assert len(kn.topics[0].children) == 1
+            assert len(kn.topics[0].children[0].knowledge_items) == 1
+            ev = kn.topics[0].children[0].knowledge_items[0].evidence[0]
+            assert ev.start_ms == 4200
+            assert ev.speaker_label == "speaker_1"
+
+            st = get_recording_status(s, recording_id=rec_failed_id, user_id=user_a)
+            assert st.can_retry is True
+            assert st.retryable_stage == "extraction"
+            assert [stage.stage for stage in st.stages] == [
+                "transcription",
+                "chunking",
+                "extraction",
+                "merging",
+                "validation",
+            ]
+
+            for fn in (
+                lambda: get_recording_transcript(
+                    s, recording_id=rec_completed_id, user_id=user_b
+                ),
+                lambda: get_recording_knowledge(
+                    s, recording_id=rec_completed_id, user_id=user_b
+                ),
+                lambda: get_recording_status(
+                    s, recording_id=rec_failed_id, user_id=user_b
+                ),
+                lambda: retry_recording(s, recording_id=rec_failed_id, user_id=user_b),
+            ):
+                with pytest.raises(AppError) as exc_info:
+                    fn()
+                assert exc_info.value.status_code == 404
+
+        # Concurrent retry race: exactly one succeeds, one gets 409
+        def _attempt_retry() -> str:
+            with session_factory() as s:
+                try:
+                    res = retry_recording(s, recording_id=rec_failed_id, user_id=user_a)
+                    return f"ok:{res.retried_stage}"
+                except AppError as exc:
+                    return f"err:{exc.status_code}:{exc.code}"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_attempt_retry)
+            f2 = pool.submit(_attempt_retry)
+            outcomes = sorted([f1.result(), f2.result()])
+
+        assert outcomes == [
+            "err:409:invalid_state_transition",
+            "ok:extraction",
+        ]
+
+        # Confirm completed stages and cached payloads preserved, failed job reset cleanly
+        with session_factory() as s:
+            jobs = {
+                j.stage: j
+                for j in s.execute(
+                    select(ProcessingJob).where(
+                        ProcessingJob.recording_id == rec_failed_id
+                    )
+                )
+                .scalars()
+                .all()
+            }
+            assert set(jobs.keys()) == {"transcription", "chunking", "extraction"}
+            assert jobs["transcription"].status == "completed"
+            assert jobs["transcription"].payload == {"sarvam_job_id": "srv-preserve-me"}
+            assert jobs["chunking"].status == "completed"
+            assert jobs["extraction"].status == "pending"
+            assert jobs["extraction"].attempts == 0
+            assert jobs["extraction"].completed_at is None
+            assert jobs["extraction"].error_message is None
+            assert jobs["extraction"].payload == {
+                "chunk_results": {"0": {"output": {"chunk_overview": "cached chunk 0"}}}
+            }
+            rec_after = s.get(Recording, rec_failed_id)
+            assert rec_after is not None and rec_after.status == "queued"
+    finally:
+        with session_factory() as s:
+            for uid in (user_a, user_b):
+                s.execute(
+                    text("DELETE FROM auth.users WHERE id = :id"),
+                    {"id": uid},
+                )
+            s.commit()
+        with session_factory() as s:
+            remaining = s.execute(
+                text(
+                    "SELECT COUNT(*) FROM public.recordings WHERE user_id IN (:a, :b)"
+                ),
+                {"a": user_a, "b": user_b},
+            ).scalar_one()
+            assert remaining == 0
+        engine.dispose()

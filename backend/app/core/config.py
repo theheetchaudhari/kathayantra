@@ -151,6 +151,7 @@ class Settings(BaseSettings):
         default="recordings", min_length=1, max_length=63
     )
     max_upload_size_mb: int = Field(default=50, ge=1, le=500)
+    signed_audio_url_expires_seconds: int = Field(default=300, ge=30, le=3600)
 
     # Sarvam Saaras V4 Batch transcription defaults
     sarvam_transcription_model: str = Field(
@@ -514,6 +515,7 @@ class Settings(BaseSettings):
             "sarvam_poll_timeout_seconds": self.sarvam_poll_timeout_seconds,
             "storage_bucket_recordings": self.storage_bucket_recordings,
             "max_upload_size_mb": self.max_upload_size_mb,
+            "signed_audio_url_expires_seconds": self.signed_audio_url_expires_seconds,
             "worker_poll_interval_seconds": self.worker_poll_interval_seconds,
             "worker_lease_timeout_seconds": self.worker_lease_timeout_seconds,
             "worker_heartbeat_interval_seconds": self.worker_heartbeat_interval_seconds,

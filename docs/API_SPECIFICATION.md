@@ -1,6 +1,6 @@
 # API Specification — Kathayantra
 
-**Status:** Partially Implemented (`GET /api/v1/health`, `GET /api/v1/ready`, and Phase 4 `/api/v1/recordings` + `complete-upload` endpoints implemented & verified; Phase 5 worker processes queued `transcription` jobs via Sarvam Saaras V4 Batch API; audio playback URL, status/retry, transcript, knowledge, QA, and export HTTP endpoints remain pending)
+**Status:** Phase 7 Endpoints Implemented & Live Verified (`GET /api/v1/health`, `GET /api/v1/ready`, and all `/api/v1/recordings` CRUD, upload, audio-url, status, retry, transcript, and knowledge endpoints implemented; QA and export endpoints remain pending Phase 8)
 **Base URL:** `/api/v1`
 **Authentication:** Supabase JWT (`Authorization: Bearer <token>`) on all protected endpoints (health/readiness endpoints require no auth).
 
@@ -89,18 +89,62 @@ All `/api/v1/recordings` endpoints require `Authorization: Bearer <supabase-jwt>
 5. **`GET /api/v1/recordings/{recording_id}`** (`200 OK`) — Retrieve owned recording metadata, `overview`, and status.
 6. **`DELETE /api/v1/recordings/{recording_id}`** (`204 No Content`) — Delete owned DB row (cascading to child tables) and attempt best-effort removal from private Storage. If Storage removal fails after DB commit, logs an orphaned `storage_path` warning for cleanup rather than failing the committed delete.
 
-### Planned (Not Yet Implemented)
-- `GET /recordings/{recording_id}/audio-url` — Verify ownership and return a short-lived signed download URL for private playback.
+### Audio Playback URL (Phase 7 Implemented)
 
-## 5. Processing
+7. **`GET /api/v1/recordings/{recording_id}/audio-url`** (`200 OK`)
+   - Verifies ownership (`404 recording_not_found` for missing or non-owned IDs) and rejects recordings still in `'uploading'` status (`409 audio_not_ready`).
+   - Validates `storage_path` and generates a short-lived signed download URL via `SupabaseStorageService.create_signed_download_url()` (`SIGNED_AUDIO_URL_EXPIRES_SECONDS`, default `300s`).
+   - Never logs signed URLs or tokens; does **not** expose `storage_path`.
+   - **Response:**
+     ```json
+     {
+       "recording_id": "...",
+       "url": "https://.../storage/v1/object/sign/...",
+       "expires_in_seconds": 300,
+       "expires_at": "2026-12-27T10:05:00+00:00"
+     }
+     ```
 
-- `GET /recordings/{recording_id}/status` — Return recording status and per-stage `processing_jobs` progress (`transcription`, `chunking`, `extraction`, `merging`, `validation`).
-- `POST /recordings/{recording_id}/retry` — Retry a `'failed'` stage without re-running completed earlier stages.
+## 5. Processing (Phase 7 Implemented)
 
-## 6. Transcript & Knowledge
+8. **`GET /api/v1/recordings/{recording_id}/status`** (`200 OK`)
+   - Returns recording status, `current_stage`, `progress_percent` (`0–100`; `100` when recording is `completed`, including empty-transcript short-circuit), `completed_stages`, `total_stages` (`5`), `can_retry`, `retryable_stage`, safe `error_message`, `updated_at`, and ordered `stages` (`transcription`, `chunking`, `extraction`, `merging`, `validation` with status `'not_started'` for stages without a job row yet).
+   - Never exposes `payload`, `locked_by`, `locked_at`, `idempotency_key`, or secrets.
+9. **`POST /api/v1/recordings/{recording_id}/retry`** (`200 OK`)
+   - Optional JSON body: `{ "stage": "extraction" }` (or empty body to automatically retry the earliest failed stage).
+   - Runs inside a transactional `FOR UPDATE` lock on both `recordings` and `processing_jobs` (ordered by `stage` to avoid deadlocks).
+   - Rejects non-failed recordings, running stages, completed stages, non-failed stages, or stages with incomplete prerequisites with `409` standard error envelope.
+   - Resets **only** the failed stage (`status = 'pending'`, `attempts = 0`, clears `locked_at`, `locked_by`, `next_retry_at`, `completed_at`, `error_message`) and transitions `recordings.status = 'queued'`, while preserving all completed earlier stages, cached `payload` (`sarvam_job_id`, `chunks`, `chunk_results`, `merged_result`), `idempotency_key`, `prompt_version`, `model_name`, and `max_attempts`.
+   - **Response:** `{ "recording": { ... }, "job": { ... }, "retried_stage": "extraction" }`.
 
-- `GET /recordings/{recording_id}/transcript` — Return ordered `transcript_segments` with `start_ms`, `end_ms`, `speaker_label`, and `text`.
-- `GET /recordings/{recording_id}/knowledge` — Return `overview`, hierarchical `topics` (parent-child), `knowledge_items`, and resolved `evidence_links` with authoritative timestamps/speakers.
+## 6. Transcript & Knowledge (Phase 7 Implemented)
+
+10. **`GET /api/v1/recordings/{recording_id}/transcript`** (`200 OK`)
+    - Query params: `limit` (default `50`, min `1`, max `200`), `offset` (default `0`, min `0`).
+    - Ordered by `segment_index ASC, id ASC`.
+    - **Response:**
+      ```json
+      {
+        "items": [
+          {
+            "id": "...",
+            "segment_index": 0,
+            "speaker_label": "speaker_0",
+            "start_ms": 0,
+            "end_ms": 4200,
+            "text": "...",
+            "language": "hi-IN"
+          }
+        ],
+        "total": 40,
+        "limit": 50,
+        "offset": 0
+      }
+      ```
+11. **`GET /api/v1/recordings/{recording_id}/knowledge`** (`200 OK`)
+    - Executes 4 recording-scoped queries (no N+1) with an explicit same-recording join on `evidence_links` → `transcript_segments`.
+    - Returns `recording_id`, `status`, `detected_language`, `overview`, recursive `topics` (parent-child hierarchy with cycle safety and attached evidence/items), flat `knowledge_items` (`fact`, `decision`, `question`, `action_item`), `unassigned_items`, and `counts` (`topics`, `knowledge_items`, `fact`, `decision`, `question`, `action_item`, `evidence_links`).
+    - Every evidence reference resolves authoritatively from `transcript_segments`: `transcript_segment_id`, `segment_index`, `start_ms`, `end_ms`, `speaker_label`, `text`, `language`.
 
 ## 7. Question Answering
 
