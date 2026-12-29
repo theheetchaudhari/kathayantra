@@ -65,7 +65,54 @@ describe('Public homepage & preloaded read-only demo', () => {
     vi.clearAllMocks();
   });
 
-  it('renders editorial homepage with real logo, interactive preview, and demo/login CTAs', async () => {
+  it('renders editorial homepage with playable audio artifact and keyboard controls', async () => {
+    const user = userEvent.setup();
+    const playSpy = vi
+      .spyOn(window.HTMLMediaElement.prototype, 'play')
+      .mockImplementation(() => Promise.resolve());
+    const pauseSpy = vi
+      .spyOn(window.HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => {});
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/demo/recordings/:demoId" element={<div>Demo Workspace Route</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(
+      screen.getByRole('heading', { level: 1, name: /Every recording\s*has more to say/i })
+    ).toBeInTheDocument();
+
+    const logoImages = document.querySelectorAll('img[src="/logo.png"]');
+    expect(logoImages.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByRole('link', { name: /Explore.*demo/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('link', { name: /Sign in/i }).length).toBeGreaterThan(0);
+
+    // Real HTML audio element points to the actual sample WAV and displays accurate 2:10 duration
+    const audioEl = document.querySelector('audio');
+    expect(audioEl).toHaveAttribute('src', '/demo/architecture-review-demo.wav');
+    expect(screen.getAllByText(/2:10/).length).toBeGreaterThan(0);
+
+    // Clicking Play invokes real playback without navigating away
+    await user.click(screen.getByRole('button', { name: 'Play sample audio' }));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Demo Workspace Route')).not.toBeInTheDocument();
+
+    // Accessible seek slider responds to keyboard controls
+    const slider = screen.getByRole('slider', { name: 'Seek sample audio position' });
+    slider.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(slider).toHaveAttribute('aria-valuenow', '5');
+
+    playSpy.mockRestore();
+    pauseSpy.mockRestore();
+  });
+
+  it('reuses exact 0:37–0:48 evidence across all five transformation stages and lists all five user groups', async () => {
     const user = userEvent.setup();
     render(
       <MemoryRouter initialEntries={['/']}>
@@ -75,23 +122,51 @@ describe('Public homepage & preloaded read-only demo', () => {
       </MemoryRouter>
     );
 
-    expect(
-      screen.getByRole('heading', { level: 1, name: /Your recordings are/i })
-    ).toBeInTheDocument();
-    const logoImages = document.querySelectorAll('img[src="/logo.png"]');
-    expect(logoImages.length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByRole('link', { name: /Explore.*demo/i }).length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('link', { name: /Sign in/i }).length).toBeGreaterThan(0);
+    // Five-stage hairline transformation reuses the exact 0:37–0:48 evidence across all five stages
+    const tablist = screen.getByRole('tablist', { name: /Five stages from recording to evidence/i });
+    const stage1 = within(tablist).getByRole('tab', { name: /01.*Recording/i });
+    expect(stage1).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('0:37–0:48');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('architecture-review-demo.wav');
 
-    // Interactive preview tab updates linked transcript excerpt
-    await user.click(screen.getByRole('tab', { name: /segment IDs/i }));
+    // Keyboard ArrowRight switches to 02 Transcript
+    stage1.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent(
+      'FOR UPDATE SKIP LOCKED and lease recovery'
+    );
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('d1000000-0000-4000-8000-000000000004');
+
+    // 03 Topics
+    await user.click(within(tablist).getByRole('tab', { name: /03.*Topics/i }));
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('Audio Ingestion & Queue Architecture');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('PostgreSQL Job Queue');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('0:37–0:48');
+
+    // 04 Knowledge
+    await user.click(within(tablist).getByRole('tab', { name: /04.*Knowledge/i }));
+    expect(screen.getByRole('tabpanel')).toHaveTextContent(
+      'Use a PostgreSQL-backed job queue with FOR UPDATE SKIP LOCKED and lease recovery rather than introducing Redis for the MVP.'
+    );
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('0:37–0:48');
+
+    // 05 Evidence
+    await user.click(within(tablist).getByRole('tab', { name: /05.*Evidence/i }));
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('d1000000-0000-4000-8000-000000000004');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('Speaker 2 · 0:37–0:48');
+
+    // Honest sample-content caption (no fake KPI cards)
     expect(
-      screen.getByText(/The transcript stays the single source of truth/i)
+      screen.getByText(/Sample recording: 2:10 audio, 12 transcript segments, 3 main topics with 6 subtopics, and 8 extracted items/i)
     ).toBeInTheDocument();
 
-    // Transformation stage switcher works
-    await user.click(screen.getByRole('tab', { name: /03.*Topics/i }));
-    expect(screen.getByText('Parent & child topic tree')).toBeInTheDocument();
+    // All five user groups including personal voice notes
+    expect(screen.getByText('Students')).toBeInTheDocument();
+    expect(screen.getByText('Developers')).toBeInTheDocument();
+    expect(screen.getByText('Teams')).toBeInTheDocument();
+    expect(screen.getByText('Researchers')).toBeInTheDocument();
+    expect(screen.getByText('Individuals')).toBeInTheDocument();
+    expect(screen.getByText('Personal voice notes')).toBeInTheDocument();
   });
 
   it('renders public demo library with read-only sample metadata', () => {
